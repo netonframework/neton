@@ -63,9 +63,11 @@ Neton is a production-ready, engineering-focused web framework that differs from
 
 See the [payment walkthrough](https://neton.tech/guide/typed-business.html) for wiring and rollback checks. The default PostgreSQL outbox retains at most 4,096 submission identities per database. [Optional V084](neton-durable/sql/postgresql/maintenance/reusable_event_slots.md) lets standalone event stores reuse slots while retaining exact keys and receipts.
 
-## API documentation (1.2.0 proposal)
+## API documentation (1.2.0-beta.1)
 
-The proposed `neton-doc` module derives contracts from routes and serializers. Use `doc()` for application defaults or specify a title and API version. OpenAPI is the first exporter and Scalar the first viewer. The public API below is pending implementation.
+Add `neton-doc` and set the KSP argument `neton.contractMetadata` to `true` in controller modules.
+The application exports OpenAPI 3.2.1 at `/openapi.json`. Serve local Scalar assets from `doc-assets/` to use `/docs`.
+Both routes require an explicitly selected development environment. KDoc export is opt-in.
 
 ```kotlin
 Neton.run(args) {
@@ -120,7 +122,7 @@ target Apple Silicon. Rebuild Native consumers with Kotlin 2.5.0 to read the new
 ### Dependency
 
 Use `1.1.2`, the current stable release on Maven Central. The `main` branch
-targets `1.2.0`; switch to that version once it is published.
+targets `1.2.0-beta.1`. The beta requires Kotlin 2.5.0 and a compatible KSP processor.
 
 ```kotlin
 implementation("com.netonstream:neton:1.1.2")

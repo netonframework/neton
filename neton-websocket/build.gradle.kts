@@ -18,13 +18,13 @@ kotlin {
         commonTest.dependencies { implementation(kotlin("test")) }
         val nativeMain = create("nativeMain") {
             dependsOn(commonMain.get())
-            dependencies { implementation("com.netonstream:websocket:0.3.1") }
+            dependencies { implementation("com.netonstream:websocket:0.4.0") }
         }
         val nativeTest = create("nativeTest") {
             dependsOn(commonTest.get())
             dependencies {
-                implementation("com.netonstream:websocket:0.3.1")
-                implementation("com.netonstream:tls:0.3.1")
+                implementation("com.netonstream:websocket:0.4.0")
+                implementation("com.netonstream:tls:0.4.0")
                 implementation("com.netonstream:openssl:4.1.0-1")
             }
         }

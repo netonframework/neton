@@ -10,11 +10,10 @@ javaPlatform {
 
 dependencies {
     constraints {
-        val unreleased = rootProject.extra["neton.unreleasedProjects"] as Set<*>
         rootProject.subprojects
             .filter {
                 it.path != project.path && !it.path.startsWith(":examples") &&
-                    it.name != "neton" && it.name !in unreleased
+                    it.name != "neton" && !it.path.startsWith(":downstream-contract")
             }
             // External compatibility adapters have their own release lifecycle.
             .forEach { api("${project.group}:${it.name}:${project.version}") }

@@ -67,8 +67,8 @@ class CandidateRepositoryTest(unittest.TestCase):
 
     def test_complete_inventory(self):
         report = self.verify()
-        self.assertEqual(report["coordinates"], 67)
-        self.assertEqual(report["signedPayloads"], 66 * 4 + 2)  # Four files per module, two for the BOM.
+        self.assertEqual(report["coordinates"], 87)  # 17 Native modules × 5, KSP and BOM.
+        self.assertEqual(report["signedPayloads"], 86 * 4 + 2)  # Four files per module, two for the BOM.
 
     def test_missing_native_coordinate_fails(self):
         shutil.rmtree(self.group / "neton-core-mingwx64")

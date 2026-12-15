@@ -42,11 +42,41 @@ signingInMemoryKeyPassword=<key passphrase>
 
 The signing public key must be on a keyserver (`keyserver.ubuntu.com` or `keys.openpgp.org`).
 
+## 1.2.0-beta.1 publication order
+
+Use Kotlin 2.5.0. Publish the independent protocol releases in dependency order.
+Verify the preceding coordinates from Central before building the next release.
+
+| Repository | Version | Root artifacts |
+| --- | --- | --- |
+| io | 0.5.0 | io, io-testkit |
+| http | 0.4.0 | http |
+| websocket | 0.4.0 | websocket |
+| tls | 0.4.0 | tls, tls-http, tls-websocket |
+| neton | 1.2.0-beta.1 | 17 Native modules, neton-ksp and neton-bom |
+
+Keep the OpenSSL wrapper at 4.1.0-1. Reconcile its composite-build revision
+with the published tag before declaring the protocol baseline complete.
+Record the actual tag revisions and verified Central hashes in the release baseline.
+Keep the last stable framework inventory separate from the beta ABI inventory.
+
+For Portal uploads, use the production signing configuration and bundle each
+clean staged repository separately. For example, run this from the framework checkout.
+
+```sh
+python3 scripts/central-release.py bundle --repo build/staging-repo \
+  --version 1.2.0-beta.1 --name neton --modules neton
+```
+
+Upload the signed archive at https://central.sonatype.com/publishing/deployments
+and review the deployment inventory and validation status before publishing.
+Browser login replaces the API upload token only. It does not sign the files.
+
 ## Publish
 
 ### Candidate API/ABI and generated-code gates
 
-Before any publication, `checkKotlinAbi` compares the compiled APIs of all 15
+Before any publication, `checkKotlinAbi` compares the compiled APIs of all 18
 published Kotlin modules with their committed `api/` dumps. `neton-bom` is
 validated as publication metadata, not an executable ABI; the experimental
 Geario adapter is excluded from publication. ABI target inference is disabled.
@@ -93,10 +123,10 @@ PYTHONDONTWRITEBYTECODE=1 python3 tools/ci/candidate_gate.py \
 ```
 
 The output directory must not already exist. The gate uses a fresh Gradle home
-and an ephemeral test signing key, stages all 79 expected coordinates locally,
+and an ephemeral test signing key, stages all 87 expected coordinates locally,
 verifies signatures/checksums/metadata/BOM, and builds the public reference
 fixture as an independent artifact-only consumer twice. It then runs migrations
-and both shutdown cycles. Its database dependency is intentionally versionless
+and both shutdown cycles. Its database, Doc, Durable and Saga dependencies are intentionally versionless
 to exercise the published entry module's BOM. CI retains logs, repository,
 public test key and an evidence manifest, never the private key or Gradle home.
 

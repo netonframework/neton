@@ -49,8 +49,6 @@ val appleSwiftLibDir: String? by lazy {
 // ---------- Maven Central 发布（仅库模块，排除示例） ----------
 val netonVersion = project.property("netonVersion") as String
 val netonGroup = project.property("netonGroup") as String
-val unreleasedProjects = setOf("neton-durable", "neton-saga", "neton-doc")
-extra["neton.unreleasedProjects"] = unreleasedProjects
 
 subprojects {
     plugins.withId("org.jetbrains.kotlin.multiplatform") {
@@ -68,7 +66,7 @@ subprojects {
             }
         }
     }
-    if (path.startsWith(":examples")) return@subprojects
+    if (path.startsWith(":examples") || path.startsWith(":downstream-contract")) return@subprojects
 
     group = netonGroup
     version = netonVersion
@@ -102,9 +100,6 @@ subprojects {
             }
         }
     }
-
-    // These modules are built and tested, but not in the current release inventory.
-    if (name in unreleasedProjects) return@subprojects
 
     apply(plugin = "maven-publish")
     apply(plugin = "signing")

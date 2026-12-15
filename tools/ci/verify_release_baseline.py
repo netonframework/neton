@@ -24,6 +24,13 @@ CENTRAL_ATTEMPTS = 3
 CENTRAL_BACKOFF_SECONDS = 90
 GROUP = "com.netonstream"
 NS = {"m": "http://maven.apache.org/POM/4.0.0"}
+# The stable 1.1.2 Central inventory predates four modules in the 1.2 candidate.
+# Verify it independently of the current ABI surface.
+STABLE_112 = {
+    "neton", "neton-bom", "neton-cache", "neton-core", "neton-database", "neton-http",
+    "neton-jobs", "neton-ksp", "neton-logging", "neton-redis", "neton-routing",
+    "neton-security", "neton-storage", "neton-validation", "neton-websocket",
+}
 PROTOCOLS = {"io", "http", "tls", "websocket", "openssl-kotlin"}
 EXPECTED = {
     "io": {"io", "io-testkit"}, "http": {"http"}, "websocket": {"websocket"},
@@ -57,10 +64,12 @@ def validate(manifest):
         require(component["repository"].startswith("https://github.com/") and component["tag"],
                 f"Missing source provenance: {name}")
         artifacts = component["artifacts"]
-        require(len(artifacts) == len(EXPECTED[name]) and
-                {a["name"] for a in artifacts} == EXPECTED[name], f"Artifact inventory drift: {name}")
+        expected = STABLE_112 if name == "neton" and component["tag"] == "v1.1.2" else EXPECTED[name]
+        require(len(artifacts) == len(expected) and
+                {a["name"] for a in artifacts} == expected, f"Artifact inventory drift: {name}")
         if name == "neton":
-            require(len({a["version"] for a in artifacts}) == 1, "Mixed Framework publication versions")
+            require({a["version"] for a in artifacts} == {component["tag"].removeprefix("v")},
+                    "Mixed or mistagged Framework publication versions")
         for artifact in artifacts:
             require(fixed_version(artifact["version"]), f"Non-release version: {artifact['name']}")
             require(set(artifact["sha256"]) == {"pom", "module"}, "Incomplete metadata hashes")

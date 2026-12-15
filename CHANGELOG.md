@@ -2,7 +2,12 @@
 
 All notable changes to Neton are documented here.
 
-## 1.2.0 — Unreleased
+## 1.2.0-beta.1 — Unreleased
+
+- Use Kotlin 2.5.0 and KSP 2.3.14. Rebuild Native consumers with the aligned compiler.
+- Include neton-net, neton-doc, neton-durable and neton-saga in the BOM alongside the existing modules.
+- Generate OpenAPI 3.2.1 from Controller bindings and serializers with six optional API annotations. KDoc export is opt-in. The development UI serves local Scalar assets.
+- Use the Command migration entry point for read-only planning, structured errors and database migration locks.
 
 - Bind plain Kotlin service clients to shared endpoints. Generate typed configuration specs with atomic validation and stable event contracts with KSP.
 - Register each Durable subscriber once using class-level `@EventHandler("target.id")`. Move the previous method ID to the class, split distinct IDs into separate classes and retain wire names and versions. Keep `@Handler` for Net dispatch.

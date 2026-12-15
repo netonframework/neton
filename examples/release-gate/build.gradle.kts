@@ -78,6 +78,9 @@ kotlin {
                 implementation("com.netonstream:neton:$candidateVersion")
                 // Deliberately versionless: the entry module's BOM must align it.
                 implementation("com.netonstream:neton-database")
+                implementation("com.netonstream:neton-doc")
+                implementation("com.netonstream:neton-saga")
+                implementation("com.netonstream:neton-durable")
             }
             implementation(libs.kotlinx.serialization.json)
             implementation(libs.kotlinx.coroutines.core)

@@ -1,0 +1,1544 @@
+// Klib ABI Dump
+// Targets: [linuxArm64, linuxX64, macosArm64, mingwX64]
+// Rendering settings:
+// - Signature version: 2
+// - Show manifest properties: true
+// - Show declarations: true
+
+// Library unique name: <com.netonstream:neton-saga>
+final enum class neton.saga/CompensationFinish : kotlin/Enum<neton.saga/CompensationFinish> { // neton.saga/CompensationFinish|null[0]
+    enum entry FENCED // neton.saga/CompensationFinish.FENCED|null[0]
+    enum entry HANDED_OFF // neton.saga/CompensationFinish.HANDED_OFF|null[0]
+    enum entry NEEDS_ATTENTION // neton.saga/CompensationFinish.NEEDS_ATTENTION|null[0]
+    enum entry RETRY_READY // neton.saga/CompensationFinish.RETRY_READY|null[0]
+
+    final val entries // neton.saga/CompensationFinish.entries|#static{}entries[0]
+        final fun <get-entries>(): kotlin.enums/EnumEntries<neton.saga/CompensationFinish> // neton.saga/CompensationFinish.entries.<get-entries>|<get-entries>#static(){}[0]
+
+    final fun valueOf(kotlin/String): neton.saga/CompensationFinish // neton.saga/CompensationFinish.valueOf|valueOf#static(kotlin.String){}[0]
+    final fun values(): kotlin/Array<neton.saga/CompensationFinish> // neton.saga/CompensationFinish.values|values#static(){}[0]
+}
+
+final enum class neton.saga/CompensationRecovery : kotlin/Enum<neton.saga/CompensationRecovery> { // neton.saga/CompensationRecovery|null[0]
+    enum entry CONFLICT // neton.saga/CompensationRecovery.CONFLICT|null[0]
+    enum entry FORBIDDEN // neton.saga/CompensationRecovery.FORBIDDEN|null[0]
+    enum entry REPLAYED // neton.saga/CompensationRecovery.REPLAYED|null[0]
+    enum entry RESUMED // neton.saga/CompensationRecovery.RESUMED|null[0]
+
+    final val entries // neton.saga/CompensationRecovery.entries|#static{}entries[0]
+        final fun <get-entries>(): kotlin.enums/EnumEntries<neton.saga/CompensationRecovery> // neton.saga/CompensationRecovery.entries.<get-entries>|<get-entries>#static(){}[0]
+
+    final fun valueOf(kotlin/String): neton.saga/CompensationRecovery // neton.saga/CompensationRecovery.valueOf|valueOf#static(kotlin.String){}[0]
+    final fun values(): kotlin/Array<neton.saga/CompensationRecovery> // neton.saga/CompensationRecovery.values|values#static(){}[0]
+}
+
+final enum class neton.saga/CompensationResultAdmission : kotlin/Enum<neton.saga/CompensationResultAdmission> { // neton.saga/CompensationResultAdmission|null[0]
+    enum entry APPLY // neton.saga/CompensationResultAdmission.APPLY|null[0]
+    enum entry EVIDENCE_ONLY // neton.saga/CompensationResultAdmission.EVIDENCE_ONLY|null[0]
+    enum entry REJECT // neton.saga/CompensationResultAdmission.REJECT|null[0]
+
+    final val entries // neton.saga/CompensationResultAdmission.entries|#static{}entries[0]
+        final fun <get-entries>(): kotlin.enums/EnumEntries<neton.saga/CompensationResultAdmission> // neton.saga/CompensationResultAdmission.entries.<get-entries>|<get-entries>#static(){}[0]
+
+    final fun valueOf(kotlin/String): neton.saga/CompensationResultAdmission // neton.saga/CompensationResultAdmission.valueOf|valueOf#static(kotlin.String){}[0]
+    final fun values(): kotlin/Array<neton.saga/CompensationResultAdmission> // neton.saga/CompensationResultAdmission.values|values#static(){}[0]
+}
+
+final enum class neton.saga/RecoveryQueueLane : kotlin/Enum<neton.saga/RecoveryQueueLane> { // neton.saga/RecoveryQueueLane|null[0]
+    enum entry COMPENSATION // neton.saga/RecoveryQueueLane.COMPENSATION|null[0]
+    enum entry NORMAL // neton.saga/RecoveryQueueLane.NORMAL|null[0]
+    enum entry RESULT // neton.saga/RecoveryQueueLane.RESULT|null[0]
+
+    final val entries // neton.saga/RecoveryQueueLane.entries|#static{}entries[0]
+        final fun <get-entries>(): kotlin.enums/EnumEntries<neton.saga/RecoveryQueueLane> // neton.saga/RecoveryQueueLane.entries.<get-entries>|<get-entries>#static(){}[0]
+
+    final fun valueOf(kotlin/String): neton.saga/RecoveryQueueLane // neton.saga/RecoveryQueueLane.valueOf|valueOf#static(kotlin.String){}[0]
+    final fun values(): kotlin/Array<neton.saga/RecoveryQueueLane> // neton.saga/RecoveryQueueLane.values|values#static(){}[0]
+}
+
+final enum class neton.saga/RecoveryQueuePause : kotlin/Enum<neton.saga/RecoveryQueuePause> { // neton.saga/RecoveryQueuePause|null[0]
+    enum entry GATE_BUSY // neton.saga/RecoveryQueuePause.GATE_BUSY|null[0]
+    enum entry LANE_RESERVATION // neton.saga/RecoveryQueuePause.LANE_RESERVATION|null[0]
+    enum entry NORMAL_LIMIT // neton.saga/RecoveryQueuePause.NORMAL_LIMIT|null[0]
+    enum entry PHYSICAL_BOUND // neton.saga/RecoveryQueuePause.PHYSICAL_BOUND|null[0]
+    enum entry PROFILE_MISMATCH // neton.saga/RecoveryQueuePause.PROFILE_MISMATCH|null[0]
+
+    final val entries // neton.saga/RecoveryQueuePause.entries|#static{}entries[0]
+        final fun <get-entries>(): kotlin.enums/EnumEntries<neton.saga/RecoveryQueuePause> // neton.saga/RecoveryQueuePause.entries.<get-entries>|<get-entries>#static(){}[0]
+
+    final fun valueOf(kotlin/String): neton.saga/RecoveryQueuePause // neton.saga/RecoveryQueuePause.valueOf|valueOf#static(kotlin.String){}[0]
+    final fun values(): kotlin/Array<neton.saga/RecoveryQueuePause> // neton.saga/RecoveryQueuePause.values|values#static(){}[0]
+}
+
+final enum class neton.saga/SagaDiscardedReplyReason : kotlin/Enum<neton.saga/SagaDiscardedReplyReason> { // neton.saga/SagaDiscardedReplyReason|null[0]
+    enum entry FENCED_WRITER // neton.saga/SagaDiscardedReplyReason.FENCED_WRITER|null[0]
+    enum entry STALE_CLAIM // neton.saga/SagaDiscardedReplyReason.STALE_CLAIM|null[0]
+
+    final val entries // neton.saga/SagaDiscardedReplyReason.entries|#static{}entries[0]
+        final fun <get-entries>(): kotlin.enums/EnumEntries<neton.saga/SagaDiscardedReplyReason> // neton.saga/SagaDiscardedReplyReason.entries.<get-entries>|<get-entries>#static(){}[0]
+
+    final fun valueOf(kotlin/String): neton.saga/SagaDiscardedReplyReason // neton.saga/SagaDiscardedReplyReason.valueOf|valueOf#static(kotlin.String){}[0]
+    final fun values(): kotlin/Array<neton.saga/SagaDiscardedReplyReason> // neton.saga/SagaDiscardedReplyReason.values|values#static(){}[0]
+}
+
+final enum class neton.saga/SagaResultDisposition : kotlin/Enum<neton.saga/SagaResultDisposition> { // neton.saga/SagaResultDisposition|null[0]
+    enum entry APPLIED // neton.saga/SagaResultDisposition.APPLIED|null[0]
+    enum entry CONFLICT // neton.saga/SagaResultDisposition.CONFLICT|null[0]
+    enum entry DEFINITION_UNAVAILABLE // neton.saga/SagaResultDisposition.DEFINITION_UNAVAILABLE|null[0]
+    enum entry DUPLICATE // neton.saga/SagaResultDisposition.DUPLICATE|null[0]
+    enum entry INVALID // neton.saga/SagaResultDisposition.INVALID|null[0]
+    enum entry NOT_MATCHED // neton.saga/SagaResultDisposition.NOT_MATCHED|null[0]
+    enum entry RECORDED // neton.saga/SagaResultDisposition.RECORDED|null[0]
+    enum entry RETRY_AUTHORITY // neton.saga/SagaResultDisposition.RETRY_AUTHORITY|null[0]
+
+    final val entries // neton.saga/SagaResultDisposition.entries|#static{}entries[0]
+        final fun <get-entries>(): kotlin.enums/EnumEntries<neton.saga/SagaResultDisposition> // neton.saga/SagaResultDisposition.entries.<get-entries>|<get-entries>#static(){}[0]
+
+    final fun valueOf(kotlin/String): neton.saga/SagaResultDisposition // neton.saga/SagaResultDisposition.valueOf|valueOf#static(kotlin.String){}[0]
+    final fun values(): kotlin/Array<neton.saga/SagaResultDisposition> // neton.saga/SagaResultDisposition.values|values#static(){}[0]
+}
+
+final enum class neton.saga/SagaStepDirection : kotlin/Enum<neton.saga/SagaStepDirection> { // neton.saga/SagaStepDirection|null[0]
+    enum entry COMPENSATION // neton.saga/SagaStepDirection.COMPENSATION|null[0]
+    enum entry FORWARD // neton.saga/SagaStepDirection.FORWARD|null[0]
+
+    final val entries // neton.saga/SagaStepDirection.entries|#static{}entries[0]
+        final fun <get-entries>(): kotlin.enums/EnumEntries<neton.saga/SagaStepDirection> // neton.saga/SagaStepDirection.entries.<get-entries>|<get-entries>#static(){}[0]
+
+    final fun valueOf(kotlin/String): neton.saga/SagaStepDirection // neton.saga/SagaStepDirection.valueOf|valueOf#static(kotlin.String){}[0]
+    final fun values(): kotlin/Array<neton.saga/SagaStepDirection> // neton.saga/SagaStepDirection.values|values#static(){}[0]
+
+    final object Companion : kotlinx.serialization.internal/SerializerFactory { // neton.saga/SagaStepDirection.Companion|null[0]
+        final fun serializer(): kotlinx.serialization/KSerializer<neton.saga/SagaStepDirection> // neton.saga/SagaStepDirection.Companion.serializer|serializer(){}[0]
+        final fun serializer(kotlin/Array<out kotlinx.serialization/KSerializer<*>>...): kotlinx.serialization/KSerializer<*> // neton.saga/SagaStepDirection.Companion.serializer|serializer(kotlin.Array<out|kotlinx.serialization.KSerializer<*>>...){}[0]
+    }
+}
+
+final enum class neton.saga/SagaWorkerOutcome : kotlin/Enum<neton.saga/SagaWorkerOutcome> { // neton.saga/SagaWorkerOutcome|null[0]
+    enum entry IDLE // neton.saga/SagaWorkerOutcome.IDLE|null[0]
+    enum entry PROGRESSED // neton.saga/SagaWorkerOutcome.PROGRESSED|null[0]
+
+    final val entries // neton.saga/SagaWorkerOutcome.entries|#static{}entries[0]
+        final fun <get-entries>(): kotlin.enums/EnumEntries<neton.saga/SagaWorkerOutcome> // neton.saga/SagaWorkerOutcome.entries.<get-entries>|<get-entries>#static(){}[0]
+
+    final fun valueOf(kotlin/String): neton.saga/SagaWorkerOutcome // neton.saga/SagaWorkerOutcome.valueOf|valueOf#static(kotlin.String){}[0]
+    final fun values(): kotlin/Array<neton.saga/SagaWorkerOutcome> // neton.saga/SagaWorkerOutcome.values|values#static(){}[0]
+}
+
+final enum class neton.saga/SerialSagaState : kotlin/Enum<neton.saga/SerialSagaState> { // neton.saga/SerialSagaState|null[0]
+    enum entry COMPENSATED // neton.saga/SerialSagaState.COMPENSATED|null[0]
+    enum entry COMPENSATING // neton.saga/SerialSagaState.COMPENSATING|null[0]
+    enum entry NEEDS_ATTENTION // neton.saga/SerialSagaState.NEEDS_ATTENTION|null[0]
+    enum entry SUCCEEDED // neton.saga/SerialSagaState.SUCCEEDED|null[0]
+    enum entry WAITING // neton.saga/SerialSagaState.WAITING|null[0]
+
+    final val entries // neton.saga/SerialSagaState.entries|#static{}entries[0]
+        final fun <get-entries>(): kotlin.enums/EnumEntries<neton.saga/SerialSagaState> // neton.saga/SerialSagaState.entries.<get-entries>|<get-entries>#static(){}[0]
+
+    final fun valueOf(kotlin/String): neton.saga/SerialSagaState // neton.saga/SerialSagaState.valueOf|valueOf#static(kotlin.String){}[0]
+    final fun values(): kotlin/Array<neton.saga/SerialSagaState> // neton.saga/SerialSagaState.values|values#static(){}[0]
+
+    final object Companion : kotlinx.serialization.internal/SerializerFactory { // neton.saga/SerialSagaState.Companion|null[0]
+        final fun serializer(): kotlinx.serialization/KSerializer<neton.saga/SerialSagaState> // neton.saga/SerialSagaState.Companion.serializer|serializer(){}[0]
+        final fun serializer(kotlin/Array<out kotlinx.serialization/KSerializer<*>>...): kotlinx.serialization/KSerializer<*> // neton.saga/SerialSagaState.Companion.serializer|serializer(kotlin.Array<out|kotlinx.serialization.KSerializer<*>>...){}[0]
+    }
+}
+
+abstract fun interface <#A: kotlin/Any?, #B: kotlin/Any?> neton.saga/ExternalOutcomeQuery { // neton.saga/ExternalOutcomeQuery|null[0]
+    abstract suspend fun query(#A): #B? // neton.saga/ExternalOutcomeQuery.query|query(1:0){}[0]
+}
+
+abstract interface neton.saga/SagaStepTransport { // neton.saga/SagaStepTransport|null[0]
+    abstract suspend fun dispatch(neton.saga/SagaStepIntent): neton.saga/SagaStepResult? // neton.saga/SagaStepTransport.dispatch|dispatch(neton.saga.SagaStepIntent){}[0]
+    abstract suspend fun query(neton.saga/SagaStepIntent): neton.saga/SagaStepResult? // neton.saga/SagaStepTransport.query|query(neton.saga.SagaStepIntent){}[0]
+}
+
+sealed interface neton.saga/CompensationClaim { // neton.saga/CompensationClaim|null[0]
+    final enum class Unavailable : kotlin/Enum<neton.saga/CompensationClaim.Unavailable>, neton.saga/CompensationClaim { // neton.saga/CompensationClaim.Unavailable|null[0]
+        enum entry AT_CAPACITY // neton.saga/CompensationClaim.Unavailable.AT_CAPACITY|null[0]
+        enum entry BACKOFF // neton.saga/CompensationClaim.Unavailable.BACKOFF|null[0]
+        enum entry BUSY // neton.saga/CompensationClaim.Unavailable.BUSY|null[0]
+        enum entry DRAINING // neton.saga/CompensationClaim.Unavailable.DRAINING|null[0]
+        enum entry HANDED_OFF // neton.saga/CompensationClaim.Unavailable.HANDED_OFF|null[0]
+        enum entry NEEDS_ATTENTION // neton.saga/CompensationClaim.Unavailable.NEEDS_ATTENTION|null[0]
+        enum entry RETIRED // neton.saga/CompensationClaim.Unavailable.RETIRED|null[0]
+
+        final val entries // neton.saga/CompensationClaim.Unavailable.entries|#static{}entries[0]
+            final fun <get-entries>(): kotlin.enums/EnumEntries<neton.saga/CompensationClaim.Unavailable> // neton.saga/CompensationClaim.Unavailable.entries.<get-entries>|<get-entries>#static(){}[0]
+
+        final fun valueOf(kotlin/String): neton.saga/CompensationClaim.Unavailable // neton.saga/CompensationClaim.Unavailable.valueOf|valueOf#static(kotlin.String){}[0]
+        final fun values(): kotlin/Array<neton.saga/CompensationClaim.Unavailable> // neton.saga/CompensationClaim.Unavailable.values|values#static(){}[0]
+    }
+
+    final class Acquired : neton.saga/CompensationClaim { // neton.saga/CompensationClaim.Acquired|null[0]
+        final val generation // neton.saga/CompensationClaim.Acquired.generation|{}generation[0]
+            final fun <get-generation>(): kotlin/Int // neton.saga/CompensationClaim.Acquired.generation.<get-generation>|<get-generation>(){}[0]
+        final val id // neton.saga/CompensationClaim.Acquired.id|{}id[0]
+            final fun <get-id>(): kotlin/String // neton.saga/CompensationClaim.Acquired.id.<get-id>|<get-id>(){}[0]
+    }
+}
+
+sealed interface neton.saga/SerialSagaAuthorityStatus { // neton.saga/SerialSagaAuthorityStatus|null[0]
+    final class Found : neton.saga/SerialSagaAuthorityStatus { // neton.saga/SerialSagaAuthorityStatus.Found|null[0]
+        constructor <init>(neton.saga/SerialSagaAuthorityView) // neton.saga/SerialSagaAuthorityStatus.Found.<init>|<init>(neton.saga.SerialSagaAuthorityView){}[0]
+
+        final val view // neton.saga/SerialSagaAuthorityStatus.Found.view|{}view[0]
+            final fun <get-view>(): neton.saga/SerialSagaAuthorityView // neton.saga/SerialSagaAuthorityStatus.Found.view.<get-view>|<get-view>(){}[0]
+
+        final fun component1(): neton.saga/SerialSagaAuthorityView // neton.saga/SerialSagaAuthorityStatus.Found.component1|component1(){}[0]
+        final fun copy(neton.saga/SerialSagaAuthorityView = ...): neton.saga/SerialSagaAuthorityStatus.Found // neton.saga/SerialSagaAuthorityStatus.Found.copy|copy(neton.saga.SerialSagaAuthorityView){}[0]
+        final fun equals(kotlin/Any?): kotlin/Boolean // neton.saga/SerialSagaAuthorityStatus.Found.equals|equals(kotlin.Any?){}[0]
+        final fun hashCode(): kotlin/Int // neton.saga/SerialSagaAuthorityStatus.Found.hashCode|hashCode(){}[0]
+        final fun toString(): kotlin/String // neton.saga/SerialSagaAuthorityStatus.Found.toString|toString(){}[0]
+    }
+
+    final object Forbidden : neton.saga/SerialSagaAuthorityStatus { // neton.saga/SerialSagaAuthorityStatus.Forbidden|null[0]
+        final fun equals(kotlin/Any?): kotlin/Boolean // neton.saga/SerialSagaAuthorityStatus.Forbidden.equals|equals(kotlin.Any?){}[0]
+        final fun hashCode(): kotlin/Int // neton.saga/SerialSagaAuthorityStatus.Forbidden.hashCode|hashCode(){}[0]
+        final fun toString(): kotlin/String // neton.saga/SerialSagaAuthorityStatus.Forbidden.toString|toString(){}[0]
+    }
+
+    final object NotFound : neton.saga/SerialSagaAuthorityStatus { // neton.saga/SerialSagaAuthorityStatus.NotFound|null[0]
+        final fun equals(kotlin/Any?): kotlin/Boolean // neton.saga/SerialSagaAuthorityStatus.NotFound.equals|equals(kotlin.Any?){}[0]
+        final fun hashCode(): kotlin/Int // neton.saga/SerialSagaAuthorityStatus.NotFound.hashCode|hashCode(){}[0]
+        final fun toString(): kotlin/String // neton.saga/SerialSagaAuthorityStatus.NotFound.toString|toString(){}[0]
+    }
+
+    final object Unknown : neton.saga/SerialSagaAuthorityStatus { // neton.saga/SerialSagaAuthorityStatus.Unknown|null[0]
+        final fun equals(kotlin/Any?): kotlin/Boolean // neton.saga/SerialSagaAuthorityStatus.Unknown.equals|equals(kotlin.Any?){}[0]
+        final fun hashCode(): kotlin/Int // neton.saga/SerialSagaAuthorityStatus.Unknown.hashCode|hashCode(){}[0]
+        final fun toString(): kotlin/String // neton.saga/SerialSagaAuthorityStatus.Unknown.toString|toString(){}[0]
+    }
+}
+
+sealed interface neton.saga/SerialSagaCommandKey { // neton.saga/SerialSagaCommandKey|null[0]
+    abstract val commandId // neton.saga/SerialSagaCommandKey.commandId|{}commandId[0]
+        abstract fun <get-commandId>(): kotlin/String // neton.saga/SerialSagaCommandKey.commandId.<get-commandId>|<get-commandId>(){}[0]
+
+    final class Archive : neton.saga/SerialSagaCommandKey { // neton.saga/SerialSagaCommandKey.Archive|null[0]
+        constructor <init>(kotlin/String) // neton.saga/SerialSagaCommandKey.Archive.<init>|<init>(kotlin.String){}[0]
+
+        final val commandId // neton.saga/SerialSagaCommandKey.Archive.commandId|{}commandId[0]
+            final fun <get-commandId>(): kotlin/String // neton.saga/SerialSagaCommandKey.Archive.commandId.<get-commandId>|<get-commandId>(){}[0]
+
+        final fun component1(): kotlin/String // neton.saga/SerialSagaCommandKey.Archive.component1|component1(){}[0]
+        final fun copy(kotlin/String = ...): neton.saga/SerialSagaCommandKey.Archive // neton.saga/SerialSagaCommandKey.Archive.copy|copy(kotlin.String){}[0]
+        final fun equals(kotlin/Any?): kotlin/Boolean // neton.saga/SerialSagaCommandKey.Archive.equals|equals(kotlin.Any?){}[0]
+        final fun hashCode(): kotlin/Int // neton.saga/SerialSagaCommandKey.Archive.hashCode|hashCode(){}[0]
+        final fun toString(): kotlin/String // neton.saga/SerialSagaCommandKey.Archive.toString|toString(){}[0]
+    }
+
+    final class Cancel : neton.saga/SerialSagaCommandKey { // neton.saga/SerialSagaCommandKey.Cancel|null[0]
+        constructor <init>(kotlin/String, kotlin/String) // neton.saga/SerialSagaCommandKey.Cancel.<init>|<init>(kotlin.String;kotlin.String){}[0]
+
+        final val commandId // neton.saga/SerialSagaCommandKey.Cancel.commandId|{}commandId[0]
+            final fun <get-commandId>(): kotlin/String // neton.saga/SerialSagaCommandKey.Cancel.commandId.<get-commandId>|<get-commandId>(){}[0]
+        final val commandScope // neton.saga/SerialSagaCommandKey.Cancel.commandScope|{}commandScope[0]
+            final fun <get-commandScope>(): kotlin/String // neton.saga/SerialSagaCommandKey.Cancel.commandScope.<get-commandScope>|<get-commandScope>(){}[0]
+
+        final fun component1(): kotlin/String // neton.saga/SerialSagaCommandKey.Cancel.component1|component1(){}[0]
+        final fun component2(): kotlin/String // neton.saga/SerialSagaCommandKey.Cancel.component2|component2(){}[0]
+        final fun copy(kotlin/String = ..., kotlin/String = ...): neton.saga/SerialSagaCommandKey.Cancel // neton.saga/SerialSagaCommandKey.Cancel.copy|copy(kotlin.String;kotlin.String){}[0]
+        final fun equals(kotlin/Any?): kotlin/Boolean // neton.saga/SerialSagaCommandKey.Cancel.equals|equals(kotlin.Any?){}[0]
+        final fun hashCode(): kotlin/Int // neton.saga/SerialSagaCommandKey.Cancel.hashCode|hashCode(){}[0]
+        final fun toString(): kotlin/String // neton.saga/SerialSagaCommandKey.Cancel.toString|toString(){}[0]
+    }
+
+    final class Recovery : neton.saga/SerialSagaCommandKey { // neton.saga/SerialSagaCommandKey.Recovery|null[0]
+        constructor <init>(kotlin/String, kotlin/String) // neton.saga/SerialSagaCommandKey.Recovery.<init>|<init>(kotlin.String;kotlin.String){}[0]
+
+        final val commandId // neton.saga/SerialSagaCommandKey.Recovery.commandId|{}commandId[0]
+            final fun <get-commandId>(): kotlin/String // neton.saga/SerialSagaCommandKey.Recovery.commandId.<get-commandId>|<get-commandId>(){}[0]
+        final val commandScope // neton.saga/SerialSagaCommandKey.Recovery.commandScope|{}commandScope[0]
+            final fun <get-commandScope>(): kotlin/String // neton.saga/SerialSagaCommandKey.Recovery.commandScope.<get-commandScope>|<get-commandScope>(){}[0]
+
+        final fun component1(): kotlin/String // neton.saga/SerialSagaCommandKey.Recovery.component1|component1(){}[0]
+        final fun component2(): kotlin/String // neton.saga/SerialSagaCommandKey.Recovery.component2|component2(){}[0]
+        final fun copy(kotlin/String = ..., kotlin/String = ...): neton.saga/SerialSagaCommandKey.Recovery // neton.saga/SerialSagaCommandKey.Recovery.copy|copy(kotlin.String;kotlin.String){}[0]
+        final fun equals(kotlin/Any?): kotlin/Boolean // neton.saga/SerialSagaCommandKey.Recovery.equals|equals(kotlin.Any?){}[0]
+        final fun hashCode(): kotlin/Int // neton.saga/SerialSagaCommandKey.Recovery.hashCode|hashCode(){}[0]
+        final fun toString(): kotlin/String // neton.saga/SerialSagaCommandKey.Recovery.toString|toString(){}[0]
+    }
+}
+
+final class <#A: kotlin/Any> neton.saga/SagaSnapshotHandoff { // neton.saga/SagaSnapshotHandoff|null[0]
+    constructor <init>(neton.database.api/DbContext, kotlinx.serialization/KSerializer<#A>, kotlin/Int) // neton.saga/SagaSnapshotHandoff.<init>|<init>(neton.database.api.DbContext;kotlinx.serialization.KSerializer<1:0>;kotlin.Int){}[0]
+
+    final suspend fun activate(neton.saga/SagaHandoffPlan, kotlin.coroutines/SuspendFunction1<neton.saga/SagaHandoffPlan, neton.saga/CompensationTransfer?>, kotlin.coroutines/SuspendFunction1<#A, kotlin/Boolean>, kotlin.coroutines/SuspendFunction2<neton.database.api/DbContext, #A, kotlin/Unit>): kotlin/String? // neton.saga/SagaSnapshotHandoff.activate|activate(neton.saga.SagaHandoffPlan;kotlin.coroutines.SuspendFunction1<neton.saga.SagaHandoffPlan,neton.saga.CompensationTransfer?>;kotlin.coroutines.SuspendFunction1<1:0,kotlin.Boolean>;kotlin.coroutines.SuspendFunction2<neton.database.api.DbContext,1:0,kotlin.Unit>){}[0]
+    final suspend fun retire(neton.saga/SagaHandoffPlan, kotlin.coroutines/SuspendFunction1<neton.database.api/DbContext, kotlin/Unit>, kotlin.coroutines/SuspendFunction1<neton.database.api/DbContext, #A?>): neton.saga/CompensationTransfer? // neton.saga/SagaSnapshotHandoff.retire|retire(neton.saga.SagaHandoffPlan;kotlin.coroutines.SuspendFunction1<neton.database.api.DbContext,kotlin.Unit>;kotlin.coroutines.SuspendFunction1<neton.database.api.DbContext,1:0?>){}[0]
+}
+
+final class <#A: kotlin/Any> neton.saga/WholeSagaSnapshotHandoff { // neton.saga/WholeSagaSnapshotHandoff|null[0]
+    constructor <init>(neton.database.api/DbContext, kotlinx.serialization/KSerializer<#A>, kotlin/Int) // neton.saga/WholeSagaSnapshotHandoff.<init>|<init>(neton.database.api.DbContext;kotlinx.serialization.KSerializer<1:0>;kotlin.Int){}[0]
+
+    final suspend fun acceptsNewCommands(kotlin/String): kotlin/Boolean // neton.saga/WholeSagaSnapshotHandoff.acceptsNewCommands|acceptsNewCommands(kotlin.String){}[0]
+    final suspend fun activate(neton.saga/SagaHandoffPlan, kotlin.coroutines/SuspendFunction1<neton.saga/SagaHandoffPlan, neton.saga/SagaSnapshotTransfer?>, kotlin.coroutines/SuspendFunction2<#A, kotlin.collections/List<kotlin/String>, kotlin/Boolean>, kotlin.coroutines/SuspendFunction2<neton.database.api/DbContext, #A, kotlin/Unit>): kotlin/String? // neton.saga/WholeSagaSnapshotHandoff.activate|activate(neton.saga.SagaHandoffPlan;kotlin.coroutines.SuspendFunction1<neton.saga.SagaHandoffPlan,neton.saga.SagaSnapshotTransfer?>;kotlin.coroutines.SuspendFunction2<1:0,kotlin.collections.List<kotlin.String>,kotlin.Boolean>;kotlin.coroutines.SuspendFunction2<neton.database.api.DbContext,1:0,kotlin.Unit>){}[0]
+    final suspend fun activateVerified(neton.saga/SagaHandoffPlan, kotlin.coroutines/SuspendFunction1<neton.saga/SagaHandoffPlan, neton.saga/SagaSnapshotTransfer?>, kotlin.coroutines/SuspendFunction2<#A, kotlin.collections/List<kotlin/String>, kotlin/Boolean>, kotlin.coroutines/SuspendFunction2<neton.database.api/DbContext, #A, kotlin/Unit>, kotlin.coroutines/SuspendFunction2<neton.database.api/DbContext, #A, kotlin/Unit>): kotlin/String? // neton.saga/WholeSagaSnapshotHandoff.activateVerified|activateVerified(neton.saga.SagaHandoffPlan;kotlin.coroutines.SuspendFunction1<neton.saga.SagaHandoffPlan,neton.saga.SagaSnapshotTransfer?>;kotlin.coroutines.SuspendFunction2<1:0,kotlin.collections.List<kotlin.String>,kotlin.Boolean>;kotlin.coroutines.SuspendFunction2<neton.database.api.DbContext,1:0,kotlin.Unit>;kotlin.coroutines.SuspendFunction2<neton.database.api.DbContext,1:0,kotlin.Unit>){}[0]
+    final suspend fun isRetired(kotlin/String): kotlin/Boolean // neton.saga/WholeSagaSnapshotHandoff.isRetired|isRetired(kotlin.String){}[0]
+    final suspend fun register(kotlin/String, kotlin.collections/List<neton.saga/SagaCompensationMember>) // neton.saga/WholeSagaSnapshotHandoff.register|register(kotlin.String;kotlin.collections.List<neton.saga.SagaCompensationMember>){}[0]
+    final suspend fun retire(neton.saga/SagaHandoffPlan, kotlin.coroutines/SuspendFunction1<neton.database.api/DbContext, kotlin/Boolean>, kotlin.coroutines/SuspendFunction2<neton.database.api/DbContext, kotlin/String, kotlin/Unit>, kotlin.coroutines/SuspendFunction1<neton.database.api/DbContext, #A>): neton.saga/SagaSnapshotTransfer? // neton.saga/WholeSagaSnapshotHandoff.retire|retire(neton.saga.SagaHandoffPlan;kotlin.coroutines.SuspendFunction1<neton.database.api.DbContext,kotlin.Boolean>;kotlin.coroutines.SuspendFunction2<neton.database.api.DbContext,kotlin.String,kotlin.Unit>;kotlin.coroutines.SuspendFunction1<neton.database.api.DbContext,1:0>){}[0]
+    final suspend fun retirement(kotlin/String): neton.saga/SagaSnapshotTransfer? // neton.saga/WholeSagaSnapshotHandoff.retirement|retirement(kotlin.String){}[0]
+}
+
+final class <#A: kotlin/Any?, #B: kotlin/Any?, #C: kotlin/Any?> neton.saga/ExternalReconciler { // neton.saga/ExternalReconciler|null[0]
+    constructor <init>(neton.saga/ExternalOutcomeQuery<#A, #B>, kotlin.coroutines/SuspendFunction2<#A, #B, #C?>) // neton.saga/ExternalReconciler.<init>|<init>(neton.saga.ExternalOutcomeQuery<1:0,1:1>;kotlin.coroutines.SuspendFunction2<1:0,1:1,1:2?>){}[0]
+
+    final suspend fun resolve(#A): #C? // neton.saga/ExternalReconciler.resolve|resolve(1:0){}[0]
+}
+
+final class neton.saga/CompensationBackoff { // neton.saga/CompensationBackoff|null[0]
+    constructor <init>(kotlin/Int, kotlin/Int) // neton.saga/CompensationBackoff.<init>|<init>(kotlin.Int;kotlin.Int){}[0]
+
+    final fun delayMillis(kotlin/Int, kotlin.random/Random = ...): kotlin/Int // neton.saga/CompensationBackoff.delayMillis|delayMillis(kotlin.Int;kotlin.random.Random){}[0]
+}
+
+final class neton.saga/CompensationStore { // neton.saga/CompensationStore|null[0]
+    constructor <init>(neton.database.api/DbContext) // neton.saga/CompensationStore.<init>|<init>(neton.database.api.DbContext){}[0]
+
+    final suspend fun activate(neton.saga/CompensationTransfer, kotlin/String, kotlin/String, kotlin.coroutines/SuspendFunction2<neton.database.api/DbContext, kotlin/String, kotlin/Unit>): kotlin/String? // neton.saga/CompensationStore.activate|activate(neton.saga.CompensationTransfer;kotlin.String;kotlin.String;kotlin.coroutines.SuspendFunction2<neton.database.api.DbContext,kotlin.String,kotlin.Unit>){}[0]
+    final suspend fun activation(kotlin/String, kotlin/String, kotlin/String, kotlin/String): kotlin/String? // neton.saga/CompensationStore.activation|activation(kotlin.String;kotlin.String;kotlin.String;kotlin.String){}[0]
+    final suspend fun admitResult(kotlin/String): neton.saga/CompensationResultAdmission // neton.saga/CompensationStore.admitResult|admitResult(kotlin.String){}[0]
+    final suspend fun claim(kotlin/String, kotlin/Int, kotlin.coroutines/SuspendFunction1<neton.database.api/DbContext, kotlin/Unit>): neton.saga/CompensationClaim // neton.saga/CompensationStore.claim|claim(kotlin.String;kotlin.Int;kotlin.coroutines.SuspendFunction1<neton.database.api.DbContext,kotlin.Unit>){}[0]
+    final suspend fun findRecovery(kotlin/String, kotlin/String, kotlin/Int, kotlin/Int, kotlin/String, kotlin/String, kotlin.coroutines/SuspendFunction3<kotlin/String, kotlin/String, kotlin/String, kotlin/Boolean>): neton.saga/CompensationRecovery? // neton.saga/CompensationStore.findRecovery|findRecovery(kotlin.String;kotlin.String;kotlin.Int;kotlin.Int;kotlin.String;kotlin.String;kotlin.coroutines.SuspendFunction3<kotlin.String,kotlin.String,kotlin.String,kotlin.Boolean>){}[0]
+    final suspend fun finish(neton.saga/CompensationClaim.Acquired, kotlin/Boolean, kotlin.coroutines/SuspendFunction1<neton.database.api/DbContext, kotlin/Unit>, kotlin.coroutines/SuspendFunction1<neton.database.api/DbContext, kotlin/Unit>, kotlin/Int = ...): neton.saga/CompensationFinish // neton.saga/CompensationStore.finish|finish(neton.saga.CompensationClaim.Acquired;kotlin.Boolean;kotlin.coroutines.SuspendFunction1<neton.database.api.DbContext,kotlin.Unit>;kotlin.coroutines.SuspendFunction1<neton.database.api.DbContext,kotlin.Unit>;kotlin.Int){}[0]
+    final suspend fun finishWithDelivery(neton.saga/CompensationClaim.Acquired, neton.durable/CommittedDelivery, neton.durable/DeliveryIdentity, kotlin/Long, kotlin.coroutines/SuspendFunction1<neton.database.api/DbContext, kotlin/Unit>, kotlin.coroutines/SuspendFunction1<neton.database.api/DbContext, kotlin/Unit>): neton.saga/CompensationFinish // neton.saga/CompensationStore.finishWithDelivery|finishWithDelivery(neton.saga.CompensationClaim.Acquired;neton.durable.CommittedDelivery;neton.durable.DeliveryIdentity;kotlin.Long;kotlin.coroutines.SuspendFunction1<neton.database.api.DbContext,kotlin.Unit>;kotlin.coroutines.SuspendFunction1<neton.database.api.DbContext,kotlin.Unit>){}[0]
+    final suspend fun ownsResult(kotlin/String): kotlin/Boolean // neton.saga/CompensationStore.ownsResult|ownsResult(kotlin.String){}[0]
+    final suspend fun recover(kotlin/String, kotlin/String, kotlin/Int, kotlin/Int, kotlin/String, kotlin/String, kotlin.coroutines/SuspendFunction3<kotlin/String, kotlin/String, kotlin/String, kotlin/Boolean>, kotlin.coroutines/SuspendFunction1<neton.database.api/DbContext, kotlin/Boolean>): neton.saga/CompensationRecovery // neton.saga/CompensationStore.recover|recover(kotlin.String;kotlin.String;kotlin.Int;kotlin.Int;kotlin.String;kotlin.String;kotlin.coroutines.SuspendFunction3<kotlin.String,kotlin.String,kotlin.String,kotlin.Boolean>;kotlin.coroutines.SuspendFunction1<neton.database.api.DbContext,kotlin.Boolean>){}[0]
+    final suspend fun register(kotlin/String, kotlin/Int) // neton.saga/CompensationStore.register|register(kotlin.String;kotlin.Int){}[0]
+    final suspend fun renew(neton.saga/CompensationClaim.Acquired, kotlin/Int): kotlin/Boolean // neton.saga/CompensationStore.renew|renew(neton.saga.CompensationClaim.Acquired;kotlin.Int){}[0]
+    final suspend fun retire(kotlin/String, kotlin/String, kotlin/String, kotlin/String, kotlin.coroutines/SuspendFunction1<neton.database.api/DbContext, kotlin/Unit>, kotlin.coroutines/SuspendFunction1<neton.database.api/DbContext, kotlin/String?>): neton.saga/CompensationTransfer? // neton.saga/CompensationStore.retire|retire(kotlin.String;kotlin.String;kotlin.String;kotlin.String;kotlin.coroutines.SuspendFunction1<neton.database.api.DbContext,kotlin.Unit>;kotlin.coroutines.SuspendFunction1<neton.database.api.DbContext,kotlin.String?>){}[0]
+    final suspend fun retirement(kotlin/String): neton.saga/CompensationTransfer? // neton.saga/CompensationStore.retirement|retirement(kotlin.String){}[0]
+}
+
+final class neton.saga/CompensationTransfer { // neton.saga/CompensationTransfer|null[0]
+    constructor <init>(kotlin/String, kotlin/String, kotlin/String, kotlin/String, kotlin/Int, kotlin/Int, kotlin/String, kotlin/String, kotlin/String = ..., kotlin/String = ..., kotlin/String = ...) // neton.saga/CompensationTransfer.<init>|<init>(kotlin.String;kotlin.String;kotlin.String;kotlin.String;kotlin.Int;kotlin.Int;kotlin.String;kotlin.String;kotlin.String;kotlin.String;kotlin.String){}[0]
+
+    final val audit // neton.saga/CompensationTransfer.audit|{}audit[0]
+        final fun <get-audit>(): kotlin/String // neton.saga/CompensationTransfer.audit.<get-audit>|<get-audit>(){}[0]
+    final val budget // neton.saga/CompensationTransfer.budget|{}budget[0]
+        final fun <get-budget>(): kotlin/Int // neton.saga/CompensationTransfer.budget.<get-budget>|<get-budget>(){}[0]
+    final val dueAt // neton.saga/CompensationTransfer.dueAt|{}dueAt[0]
+        final fun <get-dueAt>(): kotlin/String // neton.saga/CompensationTransfer.dueAt.<get-dueAt>|<get-dueAt>(){}[0]
+    final val generation // neton.saga/CompensationTransfer.generation|{}generation[0]
+        final fun <get-generation>(): kotlin/Int // neton.saga/CompensationTransfer.generation.<get-generation>|<get-generation>(){}[0]
+    final val id // neton.saga/CompensationTransfer.id|{}id[0]
+        final fun <get-id>(): kotlin/String // neton.saga/CompensationTransfer.id.<get-id>|<get-id>(){}[0]
+    final val payload // neton.saga/CompensationTransfer.payload|{}payload[0]
+        final fun <get-payload>(): kotlin/String // neton.saga/CompensationTransfer.payload.<get-payload>|<get-payload>(){}[0]
+    final val plan // neton.saga/CompensationTransfer.plan|{}plan[0]
+        final fun <get-plan>(): kotlin/String // neton.saga/CompensationTransfer.plan.<get-plan>|<get-plan>(){}[0]
+    final val recovery // neton.saga/CompensationTransfer.recovery|{}recovery[0]
+        final fun <get-recovery>(): kotlin/String // neton.saga/CompensationTransfer.recovery.<get-recovery>|<get-recovery>(){}[0]
+    final val source // neton.saga/CompensationTransfer.source|{}source[0]
+        final fun <get-source>(): kotlin/String // neton.saga/CompensationTransfer.source.<get-source>|<get-source>(){}[0]
+    final val state // neton.saga/CompensationTransfer.state|{}state[0]
+        final fun <get-state>(): kotlin/String // neton.saga/CompensationTransfer.state.<get-state>|<get-state>(){}[0]
+    final val target // neton.saga/CompensationTransfer.target|{}target[0]
+        final fun <get-target>(): kotlin/String // neton.saga/CompensationTransfer.target.<get-target>|<get-target>(){}[0]
+
+    final fun component1(): kotlin/String // neton.saga/CompensationTransfer.component1|component1(){}[0]
+    final fun component10(): kotlin/String // neton.saga/CompensationTransfer.component10|component10(){}[0]
+    final fun component11(): kotlin/String // neton.saga/CompensationTransfer.component11|component11(){}[0]
+    final fun component2(): kotlin/String // neton.saga/CompensationTransfer.component2|component2(){}[0]
+    final fun component3(): kotlin/String // neton.saga/CompensationTransfer.component3|component3(){}[0]
+    final fun component4(): kotlin/String // neton.saga/CompensationTransfer.component4|component4(){}[0]
+    final fun component5(): kotlin/Int // neton.saga/CompensationTransfer.component5|component5(){}[0]
+    final fun component6(): kotlin/Int // neton.saga/CompensationTransfer.component6|component6(){}[0]
+    final fun component7(): kotlin/String // neton.saga/CompensationTransfer.component7|component7(){}[0]
+    final fun component8(): kotlin/String // neton.saga/CompensationTransfer.component8|component8(){}[0]
+    final fun component9(): kotlin/String // neton.saga/CompensationTransfer.component9|component9(){}[0]
+    final fun copy(kotlin/String = ..., kotlin/String = ..., kotlin/String = ..., kotlin/String = ..., kotlin/Int = ..., kotlin/Int = ..., kotlin/String = ..., kotlin/String = ..., kotlin/String = ..., kotlin/String = ..., kotlin/String = ...): neton.saga/CompensationTransfer // neton.saga/CompensationTransfer.copy|copy(kotlin.String;kotlin.String;kotlin.String;kotlin.String;kotlin.Int;kotlin.Int;kotlin.String;kotlin.String;kotlin.String;kotlin.String;kotlin.String){}[0]
+    final fun equals(kotlin/Any?): kotlin/Boolean // neton.saga/CompensationTransfer.equals|equals(kotlin.Any?){}[0]
+    final fun hashCode(): kotlin/Int // neton.saga/CompensationTransfer.hashCode|hashCode(){}[0]
+    final fun toString(): kotlin/String // neton.saga/CompensationTransfer.toString|toString(){}[0]
+}
+
+final class neton.saga/EnlistedSaga { // neton.saga/EnlistedSaga|null[0]
+    final val created // neton.saga/EnlistedSaga.created|{}created[0]
+        final fun <get-created>(): kotlin/Boolean // neton.saga/EnlistedSaga.created.<get-created>|<get-created>(){}[0]
+    final val flowVersion // neton.saga/EnlistedSaga.flowVersion|{}flowVersion[0]
+        final fun <get-flowVersion>(): kotlin/Int // neton.saga/EnlistedSaga.flowVersion.<get-flowVersion>|<get-flowVersion>(){}[0]
+    final val sagaId // neton.saga/EnlistedSaga.sagaId|{}sagaId[0]
+        final fun <get-sagaId>(): kotlin/String // neton.saga/EnlistedSaga.sagaId.<get-sagaId>|<get-sagaId>(){}[0]
+}
+
+final class neton.saga/NetonHttpSagaStepTransport : neton.saga/SagaStepTransport { // neton.saga/NetonHttpSagaStepTransport|null[0]
+    constructor <init>(neton.http.client/HttpClient, kotlin.collections/Map<kotlin/String, neton.saga/SagaHttpPeer>) // neton.saga/NetonHttpSagaStepTransport.<init>|<init>(neton.http.client.HttpClient;kotlin.collections.Map<kotlin.String,neton.saga.SagaHttpPeer>){}[0]
+    constructor <init>(neton.http.client/HttpClient, kotlin.collections/Map<kotlin/String, neton.saga/SagaHttpPeer>, neton.logging/Logger?) // neton.saga/NetonHttpSagaStepTransport.<init>|<init>(neton.http.client.HttpClient;kotlin.collections.Map<kotlin.String,neton.saga.SagaHttpPeer>;neton.logging.Logger?){}[0]
+
+    final suspend fun dispatch(neton.saga/SagaStepIntent): neton.saga/SagaStepResult? // neton.saga/NetonHttpSagaStepTransport.dispatch|dispatch(neton.saga.SagaStepIntent){}[0]
+    final suspend fun query(neton.saga/SagaStepIntent): neton.saga/SagaStepResult? // neton.saga/NetonHttpSagaStepTransport.query|query(neton.saga.SagaStepIntent){}[0]
+}
+
+final class neton.saga/PostgresRecoveryQueueGate { // neton.saga/PostgresRecoveryQueueGate|null[0]
+    constructor <init>(kotlin/String, kotlin/Int, kotlin/Int, kotlin/Int) // neton.saga/PostgresRecoveryQueueGate.<init>|<init>(kotlin.String;kotlin.Int;kotlin.Int;kotlin.Int){}[0]
+
+    final suspend fun admitAndWrite(neton.database.api/DbContext, kotlin.collections/List<neton.saga/RecoveryQueueLane>, kotlin.coroutines/SuspendFunction2<neton.database.api/DbContext, kotlin/Int, neton.saga/RecoveryQueueUsage>, kotlin.coroutines/SuspendFunction1<neton.database.api/DbContext, kotlin/Unit>): neton.saga/RecoveryQueueDenial? // neton.saga/PostgresRecoveryQueueGate.admitAndWrite|admitAndWrite(neton.database.api.DbContext;kotlin.collections.List<neton.saga.RecoveryQueueLane>;kotlin.coroutines.SuspendFunction2<neton.database.api.DbContext,kotlin.Int,neton.saga.RecoveryQueueUsage>;kotlin.coroutines.SuspendFunction1<neton.database.api.DbContext,kotlin.Unit>){}[0]
+    final suspend fun checkAdmission(neton.database.api/DbContext, kotlin.collections/List<neton.saga/RecoveryQueueLane>, kotlin.coroutines/SuspendFunction2<neton.database.api/DbContext, kotlin/Int, neton.saga/RecoveryQueueUsage>): neton.saga/RecoveryQueueDenial? // neton.saga/PostgresRecoveryQueueGate.checkAdmission|checkAdmission(neton.database.api.DbContext;kotlin.collections.List<neton.saga.RecoveryQueueLane>;kotlin.coroutines.SuspendFunction2<neton.database.api.DbContext,kotlin.Int,neton.saga.RecoveryQueueUsage>){}[0]
+    final suspend fun enter(neton.database.api/DbContext): kotlin/Boolean // neton.saga/PostgresRecoveryQueueGate.enter|enter(neton.database.api.DbContext){}[0]
+    final suspend fun requireLiveDispatch(neton.database.api/DbContext) // neton.saga/PostgresRecoveryQueueGate.requireLiveDispatch|requireLiveDispatch(neton.database.api.DbContext){}[0]
+}
+
+final class neton.saga/RecoveryQueueDenial { // neton.saga/RecoveryQueueDenial|null[0]
+    constructor <init>(neton.saga/RecoveryQueueLane, neton.saga/RecoveryQueuePause) // neton.saga/RecoveryQueueDenial.<init>|<init>(neton.saga.RecoveryQueueLane;neton.saga.RecoveryQueuePause){}[0]
+
+    final val lane // neton.saga/RecoveryQueueDenial.lane|{}lane[0]
+        final fun <get-lane>(): neton.saga/RecoveryQueueLane // neton.saga/RecoveryQueueDenial.lane.<get-lane>|<get-lane>(){}[0]
+    final val reason // neton.saga/RecoveryQueueDenial.reason|{}reason[0]
+        final fun <get-reason>(): neton.saga/RecoveryQueuePause // neton.saga/RecoveryQueueDenial.reason.<get-reason>|<get-reason>(){}[0]
+
+    final fun component1(): neton.saga/RecoveryQueueLane // neton.saga/RecoveryQueueDenial.component1|component1(){}[0]
+    final fun component2(): neton.saga/RecoveryQueuePause // neton.saga/RecoveryQueueDenial.component2|component2(){}[0]
+    final fun copy(neton.saga/RecoveryQueueLane = ..., neton.saga/RecoveryQueuePause = ...): neton.saga/RecoveryQueueDenial // neton.saga/RecoveryQueueDenial.copy|copy(neton.saga.RecoveryQueueLane;neton.saga.RecoveryQueuePause){}[0]
+    final fun equals(kotlin/Any?): kotlin/Boolean // neton.saga/RecoveryQueueDenial.equals|equals(kotlin.Any?){}[0]
+    final fun hashCode(): kotlin/Int // neton.saga/RecoveryQueueDenial.hashCode|hashCode(){}[0]
+    final fun toString(): kotlin/String // neton.saga/RecoveryQueueDenial.toString|toString(){}[0]
+}
+
+final class neton.saga/RecoveryQueueGateBusy : kotlin/IllegalStateException { // neton.saga/RecoveryQueueGateBusy|null[0]
+    constructor <init>(kotlin/Throwable) // neton.saga/RecoveryQueueGateBusy.<init>|<init>(kotlin.Throwable){}[0]
+}
+
+final class neton.saga/RecoveryQueueProfile { // neton.saga/RecoveryQueueProfile|null[0]
+    constructor <init>(kotlin/Int, kotlin/Int, kotlin/Int) // neton.saga/RecoveryQueueProfile.<init>|<init>(kotlin.Int;kotlin.Int;kotlin.Int){}[0]
+
+    final fun admit(neton.saga/RecoveryQueueLane, kotlin/Int, kotlin/Int, kotlin/Int): neton.saga/RecoveryQueuePause? // neton.saga/RecoveryQueueProfile.admit|admit(neton.saga.RecoveryQueueLane;kotlin.Int;kotlin.Int;kotlin.Int){}[0]
+}
+
+final class neton.saga/RecoveryQueueProfileMismatch : kotlin/IllegalStateException { // neton.saga/RecoveryQueueProfileMismatch|null[0]
+    constructor <init>() // neton.saga/RecoveryQueueProfileMismatch.<init>|<init>(){}[0]
+}
+
+final class neton.saga/RecoveryQueueTurn { // neton.saga/RecoveryQueueTurn|null[0]
+    constructor <init>() // neton.saga/RecoveryQueueTurn.<init>|<init>(){}[0]
+
+    final suspend fun select(kotlin.coroutines/SuspendFunction2<neton.saga/RecoveryQueueLane, kotlin/String?, kotlin/String?>): kotlin/String? // neton.saga/RecoveryQueueTurn.select|select(kotlin.coroutines.SuspendFunction2<neton.saga.RecoveryQueueLane,kotlin.String?,kotlin.String?>){}[0]
+}
+
+final class neton.saga/RecoveryQueueUsage { // neton.saga/RecoveryQueueUsage|null[0]
+    constructor <init>(kotlin/Int, kotlin/Int, kotlin/Int) // neton.saga/RecoveryQueueUsage.<init>|<init>(kotlin.Int;kotlin.Int;kotlin.Int){}[0]
+
+    final val compensation // neton.saga/RecoveryQueueUsage.compensation|{}compensation[0]
+        final fun <get-compensation>(): kotlin/Int // neton.saga/RecoveryQueueUsage.compensation.<get-compensation>|<get-compensation>(){}[0]
+    final val normal // neton.saga/RecoveryQueueUsage.normal|{}normal[0]
+        final fun <get-normal>(): kotlin/Int // neton.saga/RecoveryQueueUsage.normal.<get-normal>|<get-normal>(){}[0]
+    final val result // neton.saga/RecoveryQueueUsage.result|{}result[0]
+        final fun <get-result>(): kotlin/Int // neton.saga/RecoveryQueueUsage.result.<get-result>|<get-result>(){}[0]
+
+    final fun component1(): kotlin/Int // neton.saga/RecoveryQueueUsage.component1|component1(){}[0]
+    final fun component2(): kotlin/Int // neton.saga/RecoveryQueueUsage.component2|component2(){}[0]
+    final fun component3(): kotlin/Int // neton.saga/RecoveryQueueUsage.component3|component3(){}[0]
+    final fun copy(kotlin/Int = ..., kotlin/Int = ..., kotlin/Int = ...): neton.saga/RecoveryQueueUsage // neton.saga/RecoveryQueueUsage.copy|copy(kotlin.Int;kotlin.Int;kotlin.Int){}[0]
+    final fun equals(kotlin/Any?): kotlin/Boolean // neton.saga/RecoveryQueueUsage.equals|equals(kotlin.Any?){}[0]
+    final fun hashCode(): kotlin/Int // neton.saga/RecoveryQueueUsage.hashCode|hashCode(){}[0]
+    final fun toString(): kotlin/String // neton.saga/RecoveryQueueUsage.toString|toString(){}[0]
+}
+
+final class neton.saga/SagaCancelCommand { // neton.saga/SagaCancelCommand|null[0]
+    constructor <init>(kotlin/String, kotlin/String, kotlin/Int, kotlin/String) // neton.saga/SagaCancelCommand.<init>|<init>(kotlin.String;kotlin.String;kotlin.Int;kotlin.String){}[0]
+
+    final val commandId // neton.saga/SagaCancelCommand.commandId|{}commandId[0]
+        final fun <get-commandId>(): kotlin/String // neton.saga/SagaCancelCommand.commandId.<get-commandId>|<get-commandId>(){}[0]
+    final val expectedVersion // neton.saga/SagaCancelCommand.expectedVersion|{}expectedVersion[0]
+        final fun <get-expectedVersion>(): kotlin/Int // neton.saga/SagaCancelCommand.expectedVersion.<get-expectedVersion>|<get-expectedVersion>(){}[0]
+    final val reason // neton.saga/SagaCancelCommand.reason|{}reason[0]
+        final fun <get-reason>(): kotlin/String // neton.saga/SagaCancelCommand.reason.<get-reason>|<get-reason>(){}[0]
+    final val sagaId // neton.saga/SagaCancelCommand.sagaId|{}sagaId[0]
+        final fun <get-sagaId>(): kotlin/String // neton.saga/SagaCancelCommand.sagaId.<get-sagaId>|<get-sagaId>(){}[0]
+
+    final fun component1(): kotlin/String // neton.saga/SagaCancelCommand.component1|component1(){}[0]
+    final fun component2(): kotlin/String // neton.saga/SagaCancelCommand.component2|component2(){}[0]
+    final fun component3(): kotlin/Int // neton.saga/SagaCancelCommand.component3|component3(){}[0]
+    final fun component4(): kotlin/String // neton.saga/SagaCancelCommand.component4|component4(){}[0]
+    final fun copy(kotlin/String = ..., kotlin/String = ..., kotlin/Int = ..., kotlin/String = ...): neton.saga/SagaCancelCommand // neton.saga/SagaCancelCommand.copy|copy(kotlin.String;kotlin.String;kotlin.Int;kotlin.String){}[0]
+    final fun equals(kotlin/Any?): kotlin/Boolean // neton.saga/SagaCancelCommand.equals|equals(kotlin.Any?){}[0]
+    final fun hashCode(): kotlin/Int // neton.saga/SagaCancelCommand.hashCode|hashCode(){}[0]
+    final fun toString(): kotlin/String // neton.saga/SagaCancelCommand.toString|toString(){}[0]
+}
+
+final class neton.saga/SagaCancellation { // neton.saga/SagaCancellation|null[0]
+    constructor <init>(neton.database.api/DbContext, kotlin/String) // neton.saga/SagaCancellation.<init>|<init>(neton.database.api.DbContext;kotlin.String){}[0]
+
+    final suspend fun cancel(neton.saga/SagaCancelCommand, kotlin/String, kotlin.coroutines/SuspendFunction0<kotlin/Boolean>, kotlin.coroutines/SuspendFunction2<neton.database.api/DbContext, neton.saga/SagaCancelCommand, neton.durable/CommandDecision>): neton.durable/CommandReceipt // neton.saga/SagaCancellation.cancel|cancel(neton.saga.SagaCancelCommand;kotlin.String;kotlin.coroutines.SuspendFunction0<kotlin.Boolean>;kotlin.coroutines.SuspendFunction2<neton.database.api.DbContext,neton.saga.SagaCancelCommand,neton.durable.CommandDecision>){}[0]
+    final suspend fun cancel(neton.saga/SagaCancelCommand, kotlin/String, neton.durable/DurableTimers, kotlin.coroutines/SuspendFunction0<kotlin/Boolean>, kotlin.coroutines/SuspendFunction3<neton.database.api/DbContext, neton.saga/SagaCancelCommand, neton.durable/EnlistedTimers, neton.durable/CommandDecision>): neton.durable/CommandReceipt // neton.saga/SagaCancellation.cancel|cancel(neton.saga.SagaCancelCommand;kotlin.String;neton.durable.DurableTimers;kotlin.coroutines.SuspendFunction0<kotlin.Boolean>;kotlin.coroutines.SuspendFunction3<neton.database.api.DbContext,neton.saga.SagaCancelCommand,neton.durable.EnlistedTimers,neton.durable.CommandDecision>){}[0]
+    final suspend fun findCancel(neton.saga/SagaCancelCommand, kotlin/String, kotlin.coroutines/SuspendFunction0<kotlin/Boolean>): neton.durable/CommandReceipt? // neton.saga/SagaCancellation.findCancel|findCancel(neton.saga.SagaCancelCommand;kotlin.String;kotlin.coroutines.SuspendFunction0<kotlin.Boolean>){}[0]
+}
+
+final class neton.saga/SagaCompensationContract { // neton.saga/SagaCompensationContract|null[0]
+    constructor <init>(kotlin/String, kotlin/String, kotlin/Int, kotlin/Int, neton.saga/SagaStepPolicy) // neton.saga/SagaCompensationContract.<init>|<init>(kotlin.String;kotlin.String;kotlin.Int;kotlin.Int;neton.saga.SagaStepPolicy){}[0]
+
+    final val inputSchemaVersion // neton.saga/SagaCompensationContract.inputSchemaVersion|{}inputSchemaVersion[0]
+        final fun <get-inputSchemaVersion>(): kotlin/Int // neton.saga/SagaCompensationContract.inputSchemaVersion.<get-inputSchemaVersion>|<get-inputSchemaVersion>(){}[0]
+    final val operation // neton.saga/SagaCompensationContract.operation|{}operation[0]
+        final fun <get-operation>(): kotlin/String // neton.saga/SagaCompensationContract.operation.<get-operation>|<get-operation>(){}[0]
+    final val participant // neton.saga/SagaCompensationContract.participant|{}participant[0]
+        final fun <get-participant>(): kotlin/String // neton.saga/SagaCompensationContract.participant.<get-participant>|<get-participant>(){}[0]
+    final val policy // neton.saga/SagaCompensationContract.policy|{}policy[0]
+        final fun <get-policy>(): neton.saga/SagaStepPolicy // neton.saga/SagaCompensationContract.policy.<get-policy>|<get-policy>(){}[0]
+    final val resultSchemaVersion // neton.saga/SagaCompensationContract.resultSchemaVersion|{}resultSchemaVersion[0]
+        final fun <get-resultSchemaVersion>(): kotlin/Int // neton.saga/SagaCompensationContract.resultSchemaVersion.<get-resultSchemaVersion>|<get-resultSchemaVersion>(){}[0]
+
+    final fun component1(): kotlin/String // neton.saga/SagaCompensationContract.component1|component1(){}[0]
+    final fun component2(): kotlin/String // neton.saga/SagaCompensationContract.component2|component2(){}[0]
+    final fun component3(): kotlin/Int // neton.saga/SagaCompensationContract.component3|component3(){}[0]
+    final fun component4(): kotlin/Int // neton.saga/SagaCompensationContract.component4|component4(){}[0]
+    final fun component5(): neton.saga/SagaStepPolicy // neton.saga/SagaCompensationContract.component5|component5(){}[0]
+    final fun copy(kotlin/String = ..., kotlin/String = ..., kotlin/Int = ..., kotlin/Int = ..., neton.saga/SagaStepPolicy = ...): neton.saga/SagaCompensationContract // neton.saga/SagaCompensationContract.copy|copy(kotlin.String;kotlin.String;kotlin.Int;kotlin.Int;neton.saga.SagaStepPolicy){}[0]
+    final fun equals(kotlin/Any?): kotlin/Boolean // neton.saga/SagaCompensationContract.equals|equals(kotlin.Any?){}[0]
+    final fun hashCode(): kotlin/Int // neton.saga/SagaCompensationContract.hashCode|hashCode(){}[0]
+    final fun toString(): kotlin/String // neton.saga/SagaCompensationContract.toString|toString(){}[0]
+
+    final object $serializer : kotlinx.serialization.internal/GeneratedSerializer<neton.saga/SagaCompensationContract> { // neton.saga/SagaCompensationContract.$serializer|null[0]
+        final val descriptor // neton.saga/SagaCompensationContract.$serializer.descriptor|{}descriptor[0]
+            final fun <get-descriptor>(): kotlinx.serialization.descriptors/SerialDescriptor // neton.saga/SagaCompensationContract.$serializer.descriptor.<get-descriptor>|<get-descriptor>(){}[0]
+
+        final fun childSerializers(): kotlin/Array<kotlinx.serialization/KSerializer<*>> // neton.saga/SagaCompensationContract.$serializer.childSerializers|childSerializers(){}[0]
+        final fun deserialize(kotlinx.serialization.encoding/Decoder): neton.saga/SagaCompensationContract // neton.saga/SagaCompensationContract.$serializer.deserialize|deserialize(kotlinx.serialization.encoding.Decoder){}[0]
+        final fun serialize(kotlinx.serialization.encoding/Encoder, neton.saga/SagaCompensationContract) // neton.saga/SagaCompensationContract.$serializer.serialize|serialize(kotlinx.serialization.encoding.Encoder;neton.saga.SagaCompensationContract){}[0]
+    }
+
+    final object Companion { // neton.saga/SagaCompensationContract.Companion|null[0]
+        final fun serializer(): kotlinx.serialization/KSerializer<neton.saga/SagaCompensationContract> // neton.saga/SagaCompensationContract.Companion.serializer|serializer(){}[0]
+    }
+}
+
+final class neton.saga/SagaCompensationMember { // neton.saga/SagaCompensationMember|null[0]
+    constructor <init>(kotlin/String, kotlin/Int) // neton.saga/SagaCompensationMember.<init>|<init>(kotlin.String;kotlin.Int){}[0]
+
+    final val commandId // neton.saga/SagaCompensationMember.commandId|{}commandId[0]
+        final fun <get-commandId>(): kotlin/String // neton.saga/SagaCompensationMember.commandId.<get-commandId>|<get-commandId>(){}[0]
+    final val maxAttempts // neton.saga/SagaCompensationMember.maxAttempts|{}maxAttempts[0]
+        final fun <get-maxAttempts>(): kotlin/Int // neton.saga/SagaCompensationMember.maxAttempts.<get-maxAttempts>|<get-maxAttempts>(){}[0]
+
+    final fun component1(): kotlin/String // neton.saga/SagaCompensationMember.component1|component1(){}[0]
+    final fun component2(): kotlin/Int // neton.saga/SagaCompensationMember.component2|component2(){}[0]
+    final fun copy(kotlin/String = ..., kotlin/Int = ...): neton.saga/SagaCompensationMember // neton.saga/SagaCompensationMember.copy|copy(kotlin.String;kotlin.Int){}[0]
+    final fun equals(kotlin/Any?): kotlin/Boolean // neton.saga/SagaCompensationMember.equals|equals(kotlin.Any?){}[0]
+    final fun hashCode(): kotlin/Int // neton.saga/SagaCompensationMember.hashCode|hashCode(){}[0]
+    final fun toString(): kotlin/String // neton.saga/SagaCompensationMember.toString|toString(){}[0]
+}
+
+final class neton.saga/SagaDeliveryTrace : kotlin.coroutines/AbstractCoroutineContextElement { // neton.saga/SagaDeliveryTrace|null[0]
+    final val startSpanId // neton.saga/SagaDeliveryTrace.startSpanId|{}startSpanId[0]
+        final fun <get-startSpanId>(): kotlin/String // neton.saga/SagaDeliveryTrace.startSpanId.<get-startSpanId>|<get-startSpanId>(){}[0]
+    final val traceId // neton.saga/SagaDeliveryTrace.traceId|{}traceId[0]
+        final fun <get-traceId>(): kotlin/String // neton.saga/SagaDeliveryTrace.traceId.<get-traceId>|<get-traceId>(){}[0]
+}
+
+final class neton.saga/SagaForwardFact { // neton.saga/SagaForwardFact|null[0]
+    constructor <init>(neton.saga/SagaInvocationRef, kotlinx.serialization.json/JsonElement, kotlinx.serialization.json/JsonElement) // neton.saga/SagaForwardFact.<init>|<init>(neton.saga.SagaInvocationRef;kotlinx.serialization.json.JsonElement;kotlinx.serialization.json.JsonElement){}[0]
+
+    final val payload // neton.saga/SagaForwardFact.payload|{}payload[0]
+        final fun <get-payload>(): kotlinx.serialization.json/JsonElement // neton.saga/SagaForwardFact.payload.<get-payload>|<get-payload>(){}[0]
+    final val ref // neton.saga/SagaForwardFact.ref|{}ref[0]
+        final fun <get-ref>(): neton.saga/SagaInvocationRef // neton.saga/SagaForwardFact.ref.<get-ref>|<get-ref>(){}[0]
+    final val result // neton.saga/SagaForwardFact.result|{}result[0]
+        final fun <get-result>(): kotlinx.serialization.json/JsonElement // neton.saga/SagaForwardFact.result.<get-result>|<get-result>(){}[0]
+
+    final fun component1(): neton.saga/SagaInvocationRef // neton.saga/SagaForwardFact.component1|component1(){}[0]
+    final fun component2(): kotlinx.serialization.json/JsonElement // neton.saga/SagaForwardFact.component2|component2(){}[0]
+    final fun component3(): kotlinx.serialization.json/JsonElement // neton.saga/SagaForwardFact.component3|component3(){}[0]
+    final fun copy(neton.saga/SagaInvocationRef = ..., kotlinx.serialization.json/JsonElement = ..., kotlinx.serialization.json/JsonElement = ...): neton.saga/SagaForwardFact // neton.saga/SagaForwardFact.copy|copy(neton.saga.SagaInvocationRef;kotlinx.serialization.json.JsonElement;kotlinx.serialization.json.JsonElement){}[0]
+    final fun equals(kotlin/Any?): kotlin/Boolean // neton.saga/SagaForwardFact.equals|equals(kotlin.Any?){}[0]
+    final fun hashCode(): kotlin/Int // neton.saga/SagaForwardFact.hashCode|hashCode(){}[0]
+    final fun toString(): kotlin/String // neton.saga/SagaForwardFact.toString|toString(){}[0]
+}
+
+final class neton.saga/SagaHandoffPlan { // neton.saga/SagaHandoffPlan|null[0]
+    constructor <init>(kotlin/String, kotlin/String, kotlin/String, kotlin/String) // neton.saga/SagaHandoffPlan.<init>|<init>(kotlin.String;kotlin.String;kotlin.String;kotlin.String){}[0]
+
+    final val id // neton.saga/SagaHandoffPlan.id|{}id[0]
+        final fun <get-id>(): kotlin/String // neton.saga/SagaHandoffPlan.id.<get-id>|<get-id>(){}[0]
+    final val plan // neton.saga/SagaHandoffPlan.plan|{}plan[0]
+        final fun <get-plan>(): kotlin/String // neton.saga/SagaHandoffPlan.plan.<get-plan>|<get-plan>(){}[0]
+    final val source // neton.saga/SagaHandoffPlan.source|{}source[0]
+        final fun <get-source>(): kotlin/String // neton.saga/SagaHandoffPlan.source.<get-source>|<get-source>(){}[0]
+    final val target // neton.saga/SagaHandoffPlan.target|{}target[0]
+        final fun <get-target>(): kotlin/String // neton.saga/SagaHandoffPlan.target.<get-target>|<get-target>(){}[0]
+
+    final fun component1(): kotlin/String // neton.saga/SagaHandoffPlan.component1|component1(){}[0]
+    final fun component2(): kotlin/String // neton.saga/SagaHandoffPlan.component2|component2(){}[0]
+    final fun component3(): kotlin/String // neton.saga/SagaHandoffPlan.component3|component3(){}[0]
+    final fun component4(): kotlin/String // neton.saga/SagaHandoffPlan.component4|component4(){}[0]
+    final fun copy(kotlin/String = ..., kotlin/String = ..., kotlin/String = ..., kotlin/String = ...): neton.saga/SagaHandoffPlan // neton.saga/SagaHandoffPlan.copy|copy(kotlin.String;kotlin.String;kotlin.String;kotlin.String){}[0]
+    final fun equals(kotlin/Any?): kotlin/Boolean // neton.saga/SagaHandoffPlan.equals|equals(kotlin.Any?){}[0]
+    final fun hashCode(): kotlin/Int // neton.saga/SagaHandoffPlan.hashCode|hashCode(){}[0]
+    final fun toString(): kotlin/String // neton.saga/SagaHandoffPlan.toString|toString(){}[0]
+}
+
+final class neton.saga/SagaHttpPeer { // neton.saga/SagaHttpPeer|null[0]
+    constructor <init>(kotlin/String, kotlin/String, kotlin/String, kotlin/Boolean = ...) // neton.saga/SagaHttpPeer.<init>|<init>(kotlin.String;kotlin.String;kotlin.String;kotlin.Boolean){}[0]
+
+    final val dispatchUrl // neton.saga/SagaHttpPeer.dispatchUrl|{}dispatchUrl[0]
+        final fun <get-dispatchUrl>(): kotlin/String // neton.saga/SagaHttpPeer.dispatchUrl.<get-dispatchUrl>|<get-dispatchUrl>(){}[0]
+    final val propagateDeliveryTrace // neton.saga/SagaHttpPeer.propagateDeliveryTrace|{}propagateDeliveryTrace[0]
+        final fun <get-propagateDeliveryTrace>(): kotlin/Boolean // neton.saga/SagaHttpPeer.propagateDeliveryTrace.<get-propagateDeliveryTrace>|<get-propagateDeliveryTrace>(){}[0]
+    final val queryUrl // neton.saga/SagaHttpPeer.queryUrl|{}queryUrl[0]
+        final fun <get-queryUrl>(): kotlin/String // neton.saga/SagaHttpPeer.queryUrl.<get-queryUrl>|<get-queryUrl>(){}[0]
+}
+
+final class neton.saga/SagaHttpReceipt { // neton.saga/SagaHttpReceipt|null[0]
+    constructor <init>(kotlin/Int, neton.saga/SagaInvocationRef, kotlin/String, kotlin/String, neton.saga/SagaStepResult) // neton.saga/SagaHttpReceipt.<init>|<init>(kotlin.Int;neton.saga.SagaInvocationRef;kotlin.String;kotlin.String;neton.saga.SagaStepResult){}[0]
+
+    final val operation // neton.saga/SagaHttpReceipt.operation|{}operation[0]
+        final fun <get-operation>(): kotlin/String // neton.saga/SagaHttpReceipt.operation.<get-operation>|<get-operation>(){}[0]
+    final val participant // neton.saga/SagaHttpReceipt.participant|{}participant[0]
+        final fun <get-participant>(): kotlin/String // neton.saga/SagaHttpReceipt.participant.<get-participant>|<get-participant>(){}[0]
+    final val protocolVersion // neton.saga/SagaHttpReceipt.protocolVersion|{}protocolVersion[0]
+        final fun <get-protocolVersion>(): kotlin/Int // neton.saga/SagaHttpReceipt.protocolVersion.<get-protocolVersion>|<get-protocolVersion>(){}[0]
+    final val ref // neton.saga/SagaHttpReceipt.ref|{}ref[0]
+        final fun <get-ref>(): neton.saga/SagaInvocationRef // neton.saga/SagaHttpReceipt.ref.<get-ref>|<get-ref>(){}[0]
+    final val result // neton.saga/SagaHttpReceipt.result|{}result[0]
+        final fun <get-result>(): neton.saga/SagaStepResult // neton.saga/SagaHttpReceipt.result.<get-result>|<get-result>(){}[0]
+
+    final fun component1(): kotlin/Int // neton.saga/SagaHttpReceipt.component1|component1(){}[0]
+    final fun component2(): neton.saga/SagaInvocationRef // neton.saga/SagaHttpReceipt.component2|component2(){}[0]
+    final fun component3(): kotlin/String // neton.saga/SagaHttpReceipt.component3|component3(){}[0]
+    final fun component4(): kotlin/String // neton.saga/SagaHttpReceipt.component4|component4(){}[0]
+    final fun component5(): neton.saga/SagaStepResult // neton.saga/SagaHttpReceipt.component5|component5(){}[0]
+    final fun copy(kotlin/Int = ..., neton.saga/SagaInvocationRef = ..., kotlin/String = ..., kotlin/String = ..., neton.saga/SagaStepResult = ...): neton.saga/SagaHttpReceipt // neton.saga/SagaHttpReceipt.copy|copy(kotlin.Int;neton.saga.SagaInvocationRef;kotlin.String;kotlin.String;neton.saga.SagaStepResult){}[0]
+    final fun equals(kotlin/Any?): kotlin/Boolean // neton.saga/SagaHttpReceipt.equals|equals(kotlin.Any?){}[0]
+    final fun hashCode(): kotlin/Int // neton.saga/SagaHttpReceipt.hashCode|hashCode(){}[0]
+    final fun toString(): kotlin/String // neton.saga/SagaHttpReceipt.toString|toString(){}[0]
+
+    final object $serializer : kotlinx.serialization.internal/GeneratedSerializer<neton.saga/SagaHttpReceipt> { // neton.saga/SagaHttpReceipt.$serializer|null[0]
+        final val descriptor // neton.saga/SagaHttpReceipt.$serializer.descriptor|{}descriptor[0]
+            final fun <get-descriptor>(): kotlinx.serialization.descriptors/SerialDescriptor // neton.saga/SagaHttpReceipt.$serializer.descriptor.<get-descriptor>|<get-descriptor>(){}[0]
+
+        final fun childSerializers(): kotlin/Array<kotlinx.serialization/KSerializer<*>> // neton.saga/SagaHttpReceipt.$serializer.childSerializers|childSerializers(){}[0]
+        final fun deserialize(kotlinx.serialization.encoding/Decoder): neton.saga/SagaHttpReceipt // neton.saga/SagaHttpReceipt.$serializer.deserialize|deserialize(kotlinx.serialization.encoding.Decoder){}[0]
+        final fun serialize(kotlinx.serialization.encoding/Encoder, neton.saga/SagaHttpReceipt) // neton.saga/SagaHttpReceipt.$serializer.serialize|serialize(kotlinx.serialization.encoding.Encoder;neton.saga.SagaHttpReceipt){}[0]
+    }
+
+    final object Companion { // neton.saga/SagaHttpReceipt.Companion|null[0]
+        final fun serializer(): kotlinx.serialization/KSerializer<neton.saga/SagaHttpReceipt> // neton.saga/SagaHttpReceipt.Companion.serializer|serializer(){}[0]
+    }
+}
+
+final class neton.saga/SagaInvocationRef { // neton.saga/SagaInvocationRef|null[0]
+    constructor <init>(kotlin/String, kotlin/Int, kotlin/String, neton.saga/SagaStepDirection, kotlin/String) // neton.saga/SagaInvocationRef.<init>|<init>(kotlin.String;kotlin.Int;kotlin.String;neton.saga.SagaStepDirection;kotlin.String){}[0]
+
+    final val direction // neton.saga/SagaInvocationRef.direction|{}direction[0]
+        final fun <get-direction>(): neton.saga/SagaStepDirection // neton.saga/SagaInvocationRef.direction.<get-direction>|<get-direction>(){}[0]
+    final val flowVersion // neton.saga/SagaInvocationRef.flowVersion|{}flowVersion[0]
+        final fun <get-flowVersion>(): kotlin/Int // neton.saga/SagaInvocationRef.flowVersion.<get-flowVersion>|<get-flowVersion>(){}[0]
+    final val invocationId // neton.saga/SagaInvocationRef.invocationId|{}invocationId[0]
+        final fun <get-invocationId>(): kotlin/String // neton.saga/SagaInvocationRef.invocationId.<get-invocationId>|<get-invocationId>(){}[0]
+    final val sagaId // neton.saga/SagaInvocationRef.sagaId|{}sagaId[0]
+        final fun <get-sagaId>(): kotlin/String // neton.saga/SagaInvocationRef.sagaId.<get-sagaId>|<get-sagaId>(){}[0]
+    final val stepId // neton.saga/SagaInvocationRef.stepId|{}stepId[0]
+        final fun <get-stepId>(): kotlin/String // neton.saga/SagaInvocationRef.stepId.<get-stepId>|<get-stepId>(){}[0]
+
+    final fun component1(): kotlin/String // neton.saga/SagaInvocationRef.component1|component1(){}[0]
+    final fun component2(): kotlin/Int // neton.saga/SagaInvocationRef.component2|component2(){}[0]
+    final fun component3(): kotlin/String // neton.saga/SagaInvocationRef.component3|component3(){}[0]
+    final fun component4(): neton.saga/SagaStepDirection // neton.saga/SagaInvocationRef.component4|component4(){}[0]
+    final fun component5(): kotlin/String // neton.saga/SagaInvocationRef.component5|component5(){}[0]
+    final fun copy(kotlin/String = ..., kotlin/Int = ..., kotlin/String = ..., neton.saga/SagaStepDirection = ..., kotlin/String = ...): neton.saga/SagaInvocationRef // neton.saga/SagaInvocationRef.copy|copy(kotlin.String;kotlin.Int;kotlin.String;neton.saga.SagaStepDirection;kotlin.String){}[0]
+    final fun equals(kotlin/Any?): kotlin/Boolean // neton.saga/SagaInvocationRef.equals|equals(kotlin.Any?){}[0]
+    final fun hashCode(): kotlin/Int // neton.saga/SagaInvocationRef.hashCode|hashCode(){}[0]
+    final fun toString(): kotlin/String // neton.saga/SagaInvocationRef.toString|toString(){}[0]
+
+    final object $serializer : kotlinx.serialization.internal/GeneratedSerializer<neton.saga/SagaInvocationRef> { // neton.saga/SagaInvocationRef.$serializer|null[0]
+        final val descriptor // neton.saga/SagaInvocationRef.$serializer.descriptor|{}descriptor[0]
+            final fun <get-descriptor>(): kotlinx.serialization.descriptors/SerialDescriptor // neton.saga/SagaInvocationRef.$serializer.descriptor.<get-descriptor>|<get-descriptor>(){}[0]
+
+        final fun childSerializers(): kotlin/Array<kotlinx.serialization/KSerializer<*>> // neton.saga/SagaInvocationRef.$serializer.childSerializers|childSerializers(){}[0]
+        final fun deserialize(kotlinx.serialization.encoding/Decoder): neton.saga/SagaInvocationRef // neton.saga/SagaInvocationRef.$serializer.deserialize|deserialize(kotlinx.serialization.encoding.Decoder){}[0]
+        final fun serialize(kotlinx.serialization.encoding/Encoder, neton.saga/SagaInvocationRef) // neton.saga/SagaInvocationRef.$serializer.serialize|serialize(kotlinx.serialization.encoding.Encoder;neton.saga.SagaInvocationRef){}[0]
+    }
+
+    final object Companion { // neton.saga/SagaInvocationRef.Companion|null[0]
+        final val $childSerializers // neton.saga/SagaInvocationRef.Companion.$childSerializers|{}$childSerializers[0]
+
+        final fun serializer(): kotlinx.serialization/KSerializer<neton.saga/SagaInvocationRef> // neton.saga/SagaInvocationRef.Companion.serializer|serializer(){}[0]
+    }
+}
+
+final class neton.saga/SagaPayloadSchema { // neton.saga/SagaPayloadSchema|null[0]
+    constructor <init>(kotlin/Int, kotlin/Function1<kotlinx.serialization.json/JsonElement, kotlin/Boolean>) // neton.saga/SagaPayloadSchema.<init>|<init>(kotlin.Int;kotlin.Function1<kotlinx.serialization.json.JsonElement,kotlin.Boolean>){}[0]
+
+    final val accepts // neton.saga/SagaPayloadSchema.accepts|{}accepts[0]
+        final fun <get-accepts>(): kotlin/Function1<kotlinx.serialization.json/JsonElement, kotlin/Boolean> // neton.saga/SagaPayloadSchema.accepts.<get-accepts>|<get-accepts>(){}[0]
+    final val version // neton.saga/SagaPayloadSchema.version|{}version[0]
+        final fun <get-version>(): kotlin/Int // neton.saga/SagaPayloadSchema.version.<get-version>|<get-version>(){}[0]
+}
+
+final class neton.saga/SagaSnapshotTransfer { // neton.saga/SagaSnapshotTransfer|null[0]
+    constructor <init>(kotlin/String, kotlin/String, kotlin/String, kotlin/String, kotlin/String) // neton.saga/SagaSnapshotTransfer.<init>|<init>(kotlin.String;kotlin.String;kotlin.String;kotlin.String;kotlin.String){}[0]
+
+    final val id // neton.saga/SagaSnapshotTransfer.id|{}id[0]
+        final fun <get-id>(): kotlin/String // neton.saga/SagaSnapshotTransfer.id.<get-id>|<get-id>(){}[0]
+    final val payload // neton.saga/SagaSnapshotTransfer.payload|{}payload[0]
+        final fun <get-payload>(): kotlin/String // neton.saga/SagaSnapshotTransfer.payload.<get-payload>|<get-payload>(){}[0]
+    final val plan // neton.saga/SagaSnapshotTransfer.plan|{}plan[0]
+        final fun <get-plan>(): kotlin/String // neton.saga/SagaSnapshotTransfer.plan.<get-plan>|<get-plan>(){}[0]
+    final val source // neton.saga/SagaSnapshotTransfer.source|{}source[0]
+        final fun <get-source>(): kotlin/String // neton.saga/SagaSnapshotTransfer.source.<get-source>|<get-source>(){}[0]
+    final val target // neton.saga/SagaSnapshotTransfer.target|{}target[0]
+        final fun <get-target>(): kotlin/String // neton.saga/SagaSnapshotTransfer.target.<get-target>|<get-target>(){}[0]
+
+    final fun component1(): kotlin/String // neton.saga/SagaSnapshotTransfer.component1|component1(){}[0]
+    final fun component2(): kotlin/String // neton.saga/SagaSnapshotTransfer.component2|component2(){}[0]
+    final fun component3(): kotlin/String // neton.saga/SagaSnapshotTransfer.component3|component3(){}[0]
+    final fun component4(): kotlin/String // neton.saga/SagaSnapshotTransfer.component4|component4(){}[0]
+    final fun component5(): kotlin/String // neton.saga/SagaSnapshotTransfer.component5|component5(){}[0]
+    final fun copy(kotlin/String = ..., kotlin/String = ..., kotlin/String = ..., kotlin/String = ..., kotlin/String = ...): neton.saga/SagaSnapshotTransfer // neton.saga/SagaSnapshotTransfer.copy|copy(kotlin.String;kotlin.String;kotlin.String;kotlin.String;kotlin.String){}[0]
+    final fun equals(kotlin/Any?): kotlin/Boolean // neton.saga/SagaSnapshotTransfer.equals|equals(kotlin.Any?){}[0]
+    final fun hashCode(): kotlin/Int // neton.saga/SagaSnapshotTransfer.hashCode|hashCode(){}[0]
+    final fun toString(): kotlin/String // neton.saga/SagaSnapshotTransfer.toString|toString(){}[0]
+
+    final object $serializer : kotlinx.serialization.internal/GeneratedSerializer<neton.saga/SagaSnapshotTransfer> { // neton.saga/SagaSnapshotTransfer.$serializer|null[0]
+        final val descriptor // neton.saga/SagaSnapshotTransfer.$serializer.descriptor|{}descriptor[0]
+            final fun <get-descriptor>(): kotlinx.serialization.descriptors/SerialDescriptor // neton.saga/SagaSnapshotTransfer.$serializer.descriptor.<get-descriptor>|<get-descriptor>(){}[0]
+
+        final fun childSerializers(): kotlin/Array<kotlinx.serialization/KSerializer<*>> // neton.saga/SagaSnapshotTransfer.$serializer.childSerializers|childSerializers(){}[0]
+        final fun deserialize(kotlinx.serialization.encoding/Decoder): neton.saga/SagaSnapshotTransfer // neton.saga/SagaSnapshotTransfer.$serializer.deserialize|deserialize(kotlinx.serialization.encoding.Decoder){}[0]
+        final fun serialize(kotlinx.serialization.encoding/Encoder, neton.saga/SagaSnapshotTransfer) // neton.saga/SagaSnapshotTransfer.$serializer.serialize|serialize(kotlinx.serialization.encoding.Encoder;neton.saga.SagaSnapshotTransfer){}[0]
+    }
+
+    final object Companion { // neton.saga/SagaSnapshotTransfer.Companion|null[0]
+        final fun serializer(): kotlinx.serialization/KSerializer<neton.saga/SagaSnapshotTransfer> // neton.saga/SagaSnapshotTransfer.Companion.serializer|serializer(){}[0]
+    }
+}
+
+final class neton.saga/SagaStartBinding { // neton.saga/SagaStartBinding|null[0]
+    constructor <init>(neton.saga/SagaStartScope, kotlin/String, kotlin/String, kotlin/String, kotlin/Int, kotlin/String) // neton.saga/SagaStartBinding.<init>|<init>(neton.saga.SagaStartScope;kotlin.String;kotlin.String;kotlin.String;kotlin.Int;kotlin.String){}[0]
+
+    final val flow // neton.saga/SagaStartBinding.flow|{}flow[0]
+        final fun <get-flow>(): kotlin/String // neton.saga/SagaStartBinding.flow.<get-flow>|<get-flow>(){}[0]
+    final val flowVersion // neton.saga/SagaStartBinding.flowVersion|{}flowVersion[0]
+        final fun <get-flowVersion>(): kotlin/Int // neton.saga/SagaStartBinding.flowVersion.<get-flowVersion>|<get-flowVersion>(){}[0]
+    final val inputDigest // neton.saga/SagaStartBinding.inputDigest|{}inputDigest[0]
+        final fun <get-inputDigest>(): kotlin/String // neton.saga/SagaStartBinding.inputDigest.<get-inputDigest>|<get-inputDigest>(){}[0]
+    final val key // neton.saga/SagaStartBinding.key|{}key[0]
+        final fun <get-key>(): kotlin/String // neton.saga/SagaStartBinding.key.<get-key>|<get-key>(){}[0]
+    final val sagaId // neton.saga/SagaStartBinding.sagaId|{}sagaId[0]
+        final fun <get-sagaId>(): kotlin/String // neton.saga/SagaStartBinding.sagaId.<get-sagaId>|<get-sagaId>(){}[0]
+    final val scope // neton.saga/SagaStartBinding.scope|{}scope[0]
+        final fun <get-scope>(): neton.saga/SagaStartScope // neton.saga/SagaStartBinding.scope.<get-scope>|<get-scope>(){}[0]
+
+    final fun component1(): neton.saga/SagaStartScope // neton.saga/SagaStartBinding.component1|component1(){}[0]
+    final fun component2(): kotlin/String // neton.saga/SagaStartBinding.component2|component2(){}[0]
+    final fun component3(): kotlin/String // neton.saga/SagaStartBinding.component3|component3(){}[0]
+    final fun component4(): kotlin/String // neton.saga/SagaStartBinding.component4|component4(){}[0]
+    final fun component5(): kotlin/Int // neton.saga/SagaStartBinding.component5|component5(){}[0]
+    final fun component6(): kotlin/String // neton.saga/SagaStartBinding.component6|component6(){}[0]
+    final fun copy(neton.saga/SagaStartScope = ..., kotlin/String = ..., kotlin/String = ..., kotlin/String = ..., kotlin/Int = ..., kotlin/String = ...): neton.saga/SagaStartBinding // neton.saga/SagaStartBinding.copy|copy(neton.saga.SagaStartScope;kotlin.String;kotlin.String;kotlin.String;kotlin.Int;kotlin.String){}[0]
+    final fun equals(kotlin/Any?): kotlin/Boolean // neton.saga/SagaStartBinding.equals|equals(kotlin.Any?){}[0]
+    final fun hashCode(): kotlin/Int // neton.saga/SagaStartBinding.hashCode|hashCode(){}[0]
+    final fun toString(): kotlin/String // neton.saga/SagaStartBinding.toString|toString(){}[0]
+
+    final object $serializer : kotlinx.serialization.internal/GeneratedSerializer<neton.saga/SagaStartBinding> { // neton.saga/SagaStartBinding.$serializer|null[0]
+        final val descriptor // neton.saga/SagaStartBinding.$serializer.descriptor|{}descriptor[0]
+            final fun <get-descriptor>(): kotlinx.serialization.descriptors/SerialDescriptor // neton.saga/SagaStartBinding.$serializer.descriptor.<get-descriptor>|<get-descriptor>(){}[0]
+
+        final fun childSerializers(): kotlin/Array<kotlinx.serialization/KSerializer<*>> // neton.saga/SagaStartBinding.$serializer.childSerializers|childSerializers(){}[0]
+        final fun deserialize(kotlinx.serialization.encoding/Decoder): neton.saga/SagaStartBinding // neton.saga/SagaStartBinding.$serializer.deserialize|deserialize(kotlinx.serialization.encoding.Decoder){}[0]
+        final fun serialize(kotlinx.serialization.encoding/Encoder, neton.saga/SagaStartBinding) // neton.saga/SagaStartBinding.$serializer.serialize|serialize(kotlinx.serialization.encoding.Encoder;neton.saga.SagaStartBinding){}[0]
+    }
+
+    final object Companion { // neton.saga/SagaStartBinding.Companion|null[0]
+        final fun serializer(): kotlinx.serialization/KSerializer<neton.saga/SagaStartBinding> // neton.saga/SagaStartBinding.Companion.serializer|serializer(){}[0]
+    }
+}
+
+final class neton.saga/SagaStartConflict : kotlin/Exception { // neton.saga/SagaStartConflict|null[0]
+    constructor <init>() // neton.saga/SagaStartConflict.<init>|<init>(){}[0]
+}
+
+final class neton.saga/SagaStartReceipt { // neton.saga/SagaStartReceipt|null[0]
+    constructor <init>(kotlin/String, kotlin/Int) // neton.saga/SagaStartReceipt.<init>|<init>(kotlin.String;kotlin.Int){}[0]
+
+    final val flowVersion // neton.saga/SagaStartReceipt.flowVersion|{}flowVersion[0]
+        final fun <get-flowVersion>(): kotlin/Int // neton.saga/SagaStartReceipt.flowVersion.<get-flowVersion>|<get-flowVersion>(){}[0]
+    final val sagaId // neton.saga/SagaStartReceipt.sagaId|{}sagaId[0]
+        final fun <get-sagaId>(): kotlin/String // neton.saga/SagaStartReceipt.sagaId.<get-sagaId>|<get-sagaId>(){}[0]
+
+    final fun component1(): kotlin/String // neton.saga/SagaStartReceipt.component1|component1(){}[0]
+    final fun component2(): kotlin/Int // neton.saga/SagaStartReceipt.component2|component2(){}[0]
+    final fun copy(kotlin/String = ..., kotlin/Int = ...): neton.saga/SagaStartReceipt // neton.saga/SagaStartReceipt.copy|copy(kotlin.String;kotlin.Int){}[0]
+    final fun equals(kotlin/Any?): kotlin/Boolean // neton.saga/SagaStartReceipt.equals|equals(kotlin.Any?){}[0]
+    final fun hashCode(): kotlin/Int // neton.saga/SagaStartReceipt.hashCode|hashCode(){}[0]
+    final fun toString(): kotlin/String // neton.saga/SagaStartReceipt.toString|toString(){}[0]
+}
+
+final class neton.saga/SagaStartScope { // neton.saga/SagaStartScope|null[0]
+    constructor <init>(kotlin/String, kotlin/String, kotlin/String) // neton.saga/SagaStartScope.<init>|<init>(kotlin.String;kotlin.String;kotlin.String){}[0]
+
+    final val caller // neton.saga/SagaStartScope.caller|{}caller[0]
+        final fun <get-caller>(): kotlin/String // neton.saga/SagaStartScope.caller.<get-caller>|<get-caller>(){}[0]
+    final val namespace // neton.saga/SagaStartScope.namespace|{}namespace[0]
+        final fun <get-namespace>(): kotlin/String // neton.saga/SagaStartScope.namespace.<get-namespace>|<get-namespace>(){}[0]
+    final val tenant // neton.saga/SagaStartScope.tenant|{}tenant[0]
+        final fun <get-tenant>(): kotlin/String // neton.saga/SagaStartScope.tenant.<get-tenant>|<get-tenant>(){}[0]
+
+    final fun component1(): kotlin/String // neton.saga/SagaStartScope.component1|component1(){}[0]
+    final fun component2(): kotlin/String // neton.saga/SagaStartScope.component2|component2(){}[0]
+    final fun component3(): kotlin/String // neton.saga/SagaStartScope.component3|component3(){}[0]
+    final fun copy(kotlin/String = ..., kotlin/String = ..., kotlin/String = ...): neton.saga/SagaStartScope // neton.saga/SagaStartScope.copy|copy(kotlin.String;kotlin.String;kotlin.String){}[0]
+    final fun equals(kotlin/Any?): kotlin/Boolean // neton.saga/SagaStartScope.equals|equals(kotlin.Any?){}[0]
+    final fun hashCode(): kotlin/Int // neton.saga/SagaStartScope.hashCode|hashCode(){}[0]
+    final fun toString(): kotlin/String // neton.saga/SagaStartScope.toString|toString(){}[0]
+
+    final object $serializer : kotlinx.serialization.internal/GeneratedSerializer<neton.saga/SagaStartScope> { // neton.saga/SagaStartScope.$serializer|null[0]
+        final val descriptor // neton.saga/SagaStartScope.$serializer.descriptor|{}descriptor[0]
+            final fun <get-descriptor>(): kotlinx.serialization.descriptors/SerialDescriptor // neton.saga/SagaStartScope.$serializer.descriptor.<get-descriptor>|<get-descriptor>(){}[0]
+
+        final fun childSerializers(): kotlin/Array<kotlinx.serialization/KSerializer<*>> // neton.saga/SagaStartScope.$serializer.childSerializers|childSerializers(){}[0]
+        final fun deserialize(kotlinx.serialization.encoding/Decoder): neton.saga/SagaStartScope // neton.saga/SagaStartScope.$serializer.deserialize|deserialize(kotlinx.serialization.encoding.Decoder){}[0]
+        final fun serialize(kotlinx.serialization.encoding/Encoder, neton.saga/SagaStartScope) // neton.saga/SagaStartScope.$serializer.serialize|serialize(kotlinx.serialization.encoding.Encoder;neton.saga.SagaStartScope){}[0]
+    }
+
+    final object Companion { // neton.saga/SagaStartScope.Companion|null[0]
+        final fun serializer(): kotlinx.serialization/KSerializer<neton.saga/SagaStartScope> // neton.saga/SagaStartScope.Companion.serializer|serializer(){}[0]
+    }
+}
+
+final class neton.saga/SagaStarts { // neton.saga/SagaStarts|null[0]
+    constructor <init>(neton.database.api/DbContext, neton.saga/SagaStartScope) // neton.saga/SagaStarts.<init>|<init>(neton.database.api.DbContext;neton.saga.SagaStartScope){}[0]
+
+    final fun accepts(neton.saga/SagaStartBinding, kotlin/String, kotlin/String): kotlin/Boolean // neton.saga/SagaStarts.accepts|accepts(neton.saga.SagaStartBinding;kotlin.String;kotlin.String){}[0]
+    final suspend fun findStart(kotlin/String, kotlin/String): neton.saga/SagaStartReceipt? // neton.saga/SagaStarts.findStart|findStart(kotlin.String;kotlin.String){}[0]
+    final suspend fun restoreBinding(neton.saga/SagaStartBinding) // neton.saga/SagaStarts.restoreBinding|restoreBinding(neton.saga.SagaStartBinding){}[0]
+    final suspend fun snapshotBinding(kotlin/String): neton.saga/SagaStartBinding? // neton.saga/SagaStarts.snapshotBinding|snapshotBinding(kotlin.String){}[0]
+    final suspend fun start(kotlin/String, kotlin/String, kotlin/Int, kotlin/String, kotlin.coroutines/SuspendFunction2<neton.database.api/DbContext, neton.saga/SagaStartReceipt, kotlin/Unit>): neton.saga/SagaStartReceipt // neton.saga/SagaStarts.start|start(kotlin.String;kotlin.String;kotlin.Int;kotlin.String;kotlin.coroutines.SuspendFunction2<neton.database.api.DbContext,neton.saga.SagaStartReceipt,kotlin.Unit>){}[0]
+}
+
+final class neton.saga/SagaStepFacts { // neton.saga/SagaStepFacts|null[0]
+    constructor <init>(kotlinx.serialization.json/JsonElement, kotlin.collections/List<neton.saga/SagaForwardFact>) // neton.saga/SagaStepFacts.<init>|<init>(kotlinx.serialization.json.JsonElement;kotlin.collections.List<neton.saga.SagaForwardFact>){}[0]
+
+    final val completed // neton.saga/SagaStepFacts.completed|{}completed[0]
+        final fun <get-completed>(): kotlin.collections/List<neton.saga/SagaForwardFact> // neton.saga/SagaStepFacts.completed.<get-completed>|<get-completed>(){}[0]
+    final val input // neton.saga/SagaStepFacts.input|{}input[0]
+        final fun <get-input>(): kotlinx.serialization.json/JsonElement // neton.saga/SagaStepFacts.input.<get-input>|<get-input>(){}[0]
+
+    final fun component1(): kotlinx.serialization.json/JsonElement // neton.saga/SagaStepFacts.component1|component1(){}[0]
+    final fun component2(): kotlin.collections/List<neton.saga/SagaForwardFact> // neton.saga/SagaStepFacts.component2|component2(){}[0]
+    final fun copy(kotlinx.serialization.json/JsonElement = ..., kotlin.collections/List<neton.saga/SagaForwardFact> = ...): neton.saga/SagaStepFacts // neton.saga/SagaStepFacts.copy|copy(kotlinx.serialization.json.JsonElement;kotlin.collections.List<neton.saga.SagaForwardFact>){}[0]
+    final fun equals(kotlin/Any?): kotlin/Boolean // neton.saga/SagaStepFacts.equals|equals(kotlin.Any?){}[0]
+    final fun hashCode(): kotlin/Int // neton.saga/SagaStepFacts.hashCode|hashCode(){}[0]
+    final fun toString(): kotlin/String // neton.saga/SagaStepFacts.toString|toString(){}[0]
+}
+
+final class neton.saga/SagaStepIntent { // neton.saga/SagaStepIntent|null[0]
+    constructor <init>(neton.saga/SagaInvocationRef, kotlin/String, kotlin/String, kotlin/Int, kotlin/Int, kotlinx.serialization.json/JsonElement, kotlin/Long, neton.saga/SagaCompensationContract? = ...) // neton.saga/SagaStepIntent.<init>|<init>(neton.saga.SagaInvocationRef;kotlin.String;kotlin.String;kotlin.Int;kotlin.Int;kotlinx.serialization.json.JsonElement;kotlin.Long;neton.saga.SagaCompensationContract?){}[0]
+
+    final val compensation // neton.saga/SagaStepIntent.compensation|{}compensation[0]
+        final fun <get-compensation>(): neton.saga/SagaCompensationContract? // neton.saga/SagaStepIntent.compensation.<get-compensation>|<get-compensation>(){}[0]
+    final val deadlineEpochMillis // neton.saga/SagaStepIntent.deadlineEpochMillis|{}deadlineEpochMillis[0]
+        final fun <get-deadlineEpochMillis>(): kotlin/Long // neton.saga/SagaStepIntent.deadlineEpochMillis.<get-deadlineEpochMillis>|<get-deadlineEpochMillis>(){}[0]
+    final val inputSchemaVersion // neton.saga/SagaStepIntent.inputSchemaVersion|{}inputSchemaVersion[0]
+        final fun <get-inputSchemaVersion>(): kotlin/Int // neton.saga/SagaStepIntent.inputSchemaVersion.<get-inputSchemaVersion>|<get-inputSchemaVersion>(){}[0]
+    final val operation // neton.saga/SagaStepIntent.operation|{}operation[0]
+        final fun <get-operation>(): kotlin/String // neton.saga/SagaStepIntent.operation.<get-operation>|<get-operation>(){}[0]
+    final val participant // neton.saga/SagaStepIntent.participant|{}participant[0]
+        final fun <get-participant>(): kotlin/String // neton.saga/SagaStepIntent.participant.<get-participant>|<get-participant>(){}[0]
+    final val payload // neton.saga/SagaStepIntent.payload|{}payload[0]
+        final fun <get-payload>(): kotlinx.serialization.json/JsonElement // neton.saga/SagaStepIntent.payload.<get-payload>|<get-payload>(){}[0]
+    final val ref // neton.saga/SagaStepIntent.ref|{}ref[0]
+        final fun <get-ref>(): neton.saga/SagaInvocationRef // neton.saga/SagaStepIntent.ref.<get-ref>|<get-ref>(){}[0]
+    final val resultSchemaVersion // neton.saga/SagaStepIntent.resultSchemaVersion|{}resultSchemaVersion[0]
+        final fun <get-resultSchemaVersion>(): kotlin/Int // neton.saga/SagaStepIntent.resultSchemaVersion.<get-resultSchemaVersion>|<get-resultSchemaVersion>(){}[0]
+
+    final fun component1(): neton.saga/SagaInvocationRef // neton.saga/SagaStepIntent.component1|component1(){}[0]
+    final fun component2(): kotlin/String // neton.saga/SagaStepIntent.component2|component2(){}[0]
+    final fun component3(): kotlin/String // neton.saga/SagaStepIntent.component3|component3(){}[0]
+    final fun component4(): kotlin/Int // neton.saga/SagaStepIntent.component4|component4(){}[0]
+    final fun component5(): kotlin/Int // neton.saga/SagaStepIntent.component5|component5(){}[0]
+    final fun component6(): kotlinx.serialization.json/JsonElement // neton.saga/SagaStepIntent.component6|component6(){}[0]
+    final fun component7(): kotlin/Long // neton.saga/SagaStepIntent.component7|component7(){}[0]
+    final fun component8(): neton.saga/SagaCompensationContract? // neton.saga/SagaStepIntent.component8|component8(){}[0]
+    final fun copy(neton.saga/SagaInvocationRef = ..., kotlin/String = ..., kotlin/String = ..., kotlin/Int = ..., kotlin/Int = ..., kotlinx.serialization.json/JsonElement = ..., kotlin/Long = ..., neton.saga/SagaCompensationContract? = ...): neton.saga/SagaStepIntent // neton.saga/SagaStepIntent.copy|copy(neton.saga.SagaInvocationRef;kotlin.String;kotlin.String;kotlin.Int;kotlin.Int;kotlinx.serialization.json.JsonElement;kotlin.Long;neton.saga.SagaCompensationContract?){}[0]
+    final fun equals(kotlin/Any?): kotlin/Boolean // neton.saga/SagaStepIntent.equals|equals(kotlin.Any?){}[0]
+    final fun hashCode(): kotlin/Int // neton.saga/SagaStepIntent.hashCode|hashCode(){}[0]
+    final fun toString(): kotlin/String // neton.saga/SagaStepIntent.toString|toString(){}[0]
+
+    final object $serializer : kotlinx.serialization.internal/GeneratedSerializer<neton.saga/SagaStepIntent> { // neton.saga/SagaStepIntent.$serializer|null[0]
+        final val descriptor // neton.saga/SagaStepIntent.$serializer.descriptor|{}descriptor[0]
+            final fun <get-descriptor>(): kotlinx.serialization.descriptors/SerialDescriptor // neton.saga/SagaStepIntent.$serializer.descriptor.<get-descriptor>|<get-descriptor>(){}[0]
+
+        final fun childSerializers(): kotlin/Array<kotlinx.serialization/KSerializer<*>> // neton.saga/SagaStepIntent.$serializer.childSerializers|childSerializers(){}[0]
+        final fun deserialize(kotlinx.serialization.encoding/Decoder): neton.saga/SagaStepIntent // neton.saga/SagaStepIntent.$serializer.deserialize|deserialize(kotlinx.serialization.encoding.Decoder){}[0]
+        final fun serialize(kotlinx.serialization.encoding/Encoder, neton.saga/SagaStepIntent) // neton.saga/SagaStepIntent.$serializer.serialize|serialize(kotlinx.serialization.encoding.Encoder;neton.saga.SagaStepIntent){}[0]
+    }
+
+    final object Companion { // neton.saga/SagaStepIntent.Companion|null[0]
+        final fun serializer(): kotlinx.serialization/KSerializer<neton.saga/SagaStepIntent> // neton.saga/SagaStepIntent.Companion.serializer|serializer(){}[0]
+    }
+}
+
+final class neton.saga/SagaStepPolicy { // neton.saga/SagaStepPolicy|null[0]
+    constructor <init>(kotlin/Int, kotlin/Int = ..., kotlin/Int = ..., kotlin/Int = ...) // neton.saga/SagaStepPolicy.<init>|<init>(kotlin.Int;kotlin.Int;kotlin.Int;kotlin.Int){}[0]
+
+    final val leaseMillis // neton.saga/SagaStepPolicy.leaseMillis|{}leaseMillis[0]
+        final fun <get-leaseMillis>(): kotlin/Int // neton.saga/SagaStepPolicy.leaseMillis.<get-leaseMillis>|<get-leaseMillis>(){}[0]
+    final val maxAttempts // neton.saga/SagaStepPolicy.maxAttempts|{}maxAttempts[0]
+        final fun <get-maxAttempts>(): kotlin/Int // neton.saga/SagaStepPolicy.maxAttempts.<get-maxAttempts>|<get-maxAttempts>(){}[0]
+    final val retryMillis // neton.saga/SagaStepPolicy.retryMillis|{}retryMillis[0]
+        final fun <get-retryMillis>(): kotlin/Int // neton.saga/SagaStepPolicy.retryMillis.<get-retryMillis>|<get-retryMillis>(){}[0]
+    final val timeoutMillis // neton.saga/SagaStepPolicy.timeoutMillis|{}timeoutMillis[0]
+        final fun <get-timeoutMillis>(): kotlin/Int // neton.saga/SagaStepPolicy.timeoutMillis.<get-timeoutMillis>|<get-timeoutMillis>(){}[0]
+
+    final fun component1(): kotlin/Int // neton.saga/SagaStepPolicy.component1|component1(){}[0]
+    final fun component2(): kotlin/Int // neton.saga/SagaStepPolicy.component2|component2(){}[0]
+    final fun component3(): kotlin/Int // neton.saga/SagaStepPolicy.component3|component3(){}[0]
+    final fun component4(): kotlin/Int // neton.saga/SagaStepPolicy.component4|component4(){}[0]
+    final fun copy(kotlin/Int = ..., kotlin/Int = ..., kotlin/Int = ..., kotlin/Int = ...): neton.saga/SagaStepPolicy // neton.saga/SagaStepPolicy.copy|copy(kotlin.Int;kotlin.Int;kotlin.Int;kotlin.Int){}[0]
+    final fun equals(kotlin/Any?): kotlin/Boolean // neton.saga/SagaStepPolicy.equals|equals(kotlin.Any?){}[0]
+    final fun hashCode(): kotlin/Int // neton.saga/SagaStepPolicy.hashCode|hashCode(){}[0]
+    final fun toString(): kotlin/String // neton.saga/SagaStepPolicy.toString|toString(){}[0]
+
+    final object $serializer : kotlinx.serialization.internal/GeneratedSerializer<neton.saga/SagaStepPolicy> { // neton.saga/SagaStepPolicy.$serializer|null[0]
+        final val descriptor // neton.saga/SagaStepPolicy.$serializer.descriptor|{}descriptor[0]
+            final fun <get-descriptor>(): kotlinx.serialization.descriptors/SerialDescriptor // neton.saga/SagaStepPolicy.$serializer.descriptor.<get-descriptor>|<get-descriptor>(){}[0]
+
+        final fun childSerializers(): kotlin/Array<kotlinx.serialization/KSerializer<*>> // neton.saga/SagaStepPolicy.$serializer.childSerializers|childSerializers(){}[0]
+        final fun deserialize(kotlinx.serialization.encoding/Decoder): neton.saga/SagaStepPolicy // neton.saga/SagaStepPolicy.$serializer.deserialize|deserialize(kotlinx.serialization.encoding.Decoder){}[0]
+        final fun serialize(kotlinx.serialization.encoding/Encoder, neton.saga/SagaStepPolicy) // neton.saga/SagaStepPolicy.$serializer.serialize|serialize(kotlinx.serialization.encoding.Encoder;neton.saga.SagaStepPolicy){}[0]
+    }
+
+    final object Companion { // neton.saga/SagaStepPolicy.Companion|null[0]
+        final fun serializer(): kotlinx.serialization/KSerializer<neton.saga/SagaStepPolicy> // neton.saga/SagaStepPolicy.Companion.serializer|serializer(){}[0]
+    }
+}
+
+final class neton.saga/SagaStepResult { // neton.saga/SagaStepResult|null[0]
+    constructor <init>(kotlin/Int, kotlin/Boolean, kotlinx.serialization.json/JsonElement) // neton.saga/SagaStepResult.<init>|<init>(kotlin.Int;kotlin.Boolean;kotlinx.serialization.json.JsonElement){}[0]
+
+    final val payload // neton.saga/SagaStepResult.payload|{}payload[0]
+        final fun <get-payload>(): kotlinx.serialization.json/JsonElement // neton.saga/SagaStepResult.payload.<get-payload>|<get-payload>(){}[0]
+    final val schemaVersion // neton.saga/SagaStepResult.schemaVersion|{}schemaVersion[0]
+        final fun <get-schemaVersion>(): kotlin/Int // neton.saga/SagaStepResult.schemaVersion.<get-schemaVersion>|<get-schemaVersion>(){}[0]
+    final val succeeded // neton.saga/SagaStepResult.succeeded|{}succeeded[0]
+        final fun <get-succeeded>(): kotlin/Boolean // neton.saga/SagaStepResult.succeeded.<get-succeeded>|<get-succeeded>(){}[0]
+
+    final fun component1(): kotlin/Int // neton.saga/SagaStepResult.component1|component1(){}[0]
+    final fun component2(): kotlin/Boolean // neton.saga/SagaStepResult.component2|component2(){}[0]
+    final fun component3(): kotlinx.serialization.json/JsonElement // neton.saga/SagaStepResult.component3|component3(){}[0]
+    final fun copy(kotlin/Int = ..., kotlin/Boolean = ..., kotlinx.serialization.json/JsonElement = ...): neton.saga/SagaStepResult // neton.saga/SagaStepResult.copy|copy(kotlin.Int;kotlin.Boolean;kotlinx.serialization.json.JsonElement){}[0]
+    final fun equals(kotlin/Any?): kotlin/Boolean // neton.saga/SagaStepResult.equals|equals(kotlin.Any?){}[0]
+    final fun hashCode(): kotlin/Int // neton.saga/SagaStepResult.hashCode|hashCode(){}[0]
+    final fun toString(): kotlin/String // neton.saga/SagaStepResult.toString|toString(){}[0]
+
+    final object $serializer : kotlinx.serialization.internal/GeneratedSerializer<neton.saga/SagaStepResult> { // neton.saga/SagaStepResult.$serializer|null[0]
+        final val descriptor // neton.saga/SagaStepResult.$serializer.descriptor|{}descriptor[0]
+            final fun <get-descriptor>(): kotlinx.serialization.descriptors/SerialDescriptor // neton.saga/SagaStepResult.$serializer.descriptor.<get-descriptor>|<get-descriptor>(){}[0]
+
+        final fun childSerializers(): kotlin/Array<kotlinx.serialization/KSerializer<*>> // neton.saga/SagaStepResult.$serializer.childSerializers|childSerializers(){}[0]
+        final fun deserialize(kotlinx.serialization.encoding/Decoder): neton.saga/SagaStepResult // neton.saga/SagaStepResult.$serializer.deserialize|deserialize(kotlinx.serialization.encoding.Decoder){}[0]
+        final fun serialize(kotlinx.serialization.encoding/Encoder, neton.saga/SagaStepResult) // neton.saga/SagaStepResult.$serializer.serialize|serialize(kotlinx.serialization.encoding.Encoder;neton.saga.SagaStepResult){}[0]
+    }
+
+    final object Companion { // neton.saga/SagaStepResult.Companion|null[0]
+        final fun serializer(): kotlinx.serialization/KSerializer<neton.saga/SagaStepResult> // neton.saga/SagaStepResult.Companion.serializer|serializer(){}[0]
+    }
+}
+
+final class neton.saga/SerialSagaAction { // neton.saga/SerialSagaAction|null[0]
+    constructor <init>(kotlin/String, kotlin/String, neton.saga/SagaPayloadSchema, neton.saga/SagaPayloadSchema, neton.saga/SagaStepPolicy, kotlin/Function1<neton.saga/SagaStepFacts, kotlinx.serialization.json/JsonElement>) // neton.saga/SerialSagaAction.<init>|<init>(kotlin.String;kotlin.String;neton.saga.SagaPayloadSchema;neton.saga.SagaPayloadSchema;neton.saga.SagaStepPolicy;kotlin.Function1<neton.saga.SagaStepFacts,kotlinx.serialization.json.JsonElement>){}[0]
+
+    final val inputSchema // neton.saga/SerialSagaAction.inputSchema|{}inputSchema[0]
+        final fun <get-inputSchema>(): neton.saga/SagaPayloadSchema // neton.saga/SerialSagaAction.inputSchema.<get-inputSchema>|<get-inputSchema>(){}[0]
+    final val operation // neton.saga/SerialSagaAction.operation|{}operation[0]
+        final fun <get-operation>(): kotlin/String // neton.saga/SerialSagaAction.operation.<get-operation>|<get-operation>(){}[0]
+    final val participant // neton.saga/SerialSagaAction.participant|{}participant[0]
+        final fun <get-participant>(): kotlin/String // neton.saga/SerialSagaAction.participant.<get-participant>|<get-participant>(){}[0]
+    final val payload // neton.saga/SerialSagaAction.payload|{}payload[0]
+        final fun <get-payload>(): kotlin/Function1<neton.saga/SagaStepFacts, kotlinx.serialization.json/JsonElement> // neton.saga/SerialSagaAction.payload.<get-payload>|<get-payload>(){}[0]
+    final val policy // neton.saga/SerialSagaAction.policy|{}policy[0]
+        final fun <get-policy>(): neton.saga/SagaStepPolicy // neton.saga/SerialSagaAction.policy.<get-policy>|<get-policy>(){}[0]
+    final val resultSchema // neton.saga/SerialSagaAction.resultSchema|{}resultSchema[0]
+        final fun <get-resultSchema>(): neton.saga/SagaPayloadSchema // neton.saga/SerialSagaAction.resultSchema.<get-resultSchema>|<get-resultSchema>(){}[0]
+}
+
+final class neton.saga/SerialSagaActivation { // neton.saga/SerialSagaActivation|null[0]
+    constructor <init>(neton.saga/SerialSagaMigrationPlan, kotlin/String, kotlin/String, kotlin/String, kotlin.collections/List<neton.durable/MigrationActivationReceipt> = ..., kotlin.collections/List<neton.durable/TimerActivationReceipt> = ...) // neton.saga/SerialSagaActivation.<init>|<init>(neton.saga.SerialSagaMigrationPlan;kotlin.String;kotlin.String;kotlin.String;kotlin.collections.List<neton.durable.MigrationActivationReceipt>;kotlin.collections.List<neton.durable.TimerActivationReceipt>){}[0]
+
+    final val dependencyEvidence // neton.saga/SerialSagaActivation.dependencyEvidence|{}dependencyEvidence[0]
+        final fun <get-dependencyEvidence>(): kotlin.collections/List<neton.durable/MigrationActivationReceipt> // neton.saga/SerialSagaActivation.dependencyEvidence.<get-dependencyEvidence>|<get-dependencyEvidence>(){}[0]
+    final val digest // neton.saga/SerialSagaActivation.digest|{}digest[0]
+        final fun <get-digest>(): kotlin/String // neton.saga/SerialSagaActivation.digest.<get-digest>|<get-digest>(){}[0]
+    final val plan // neton.saga/SerialSagaActivation.plan|{}plan[0]
+        final fun <get-plan>(): neton.saga/SerialSagaMigrationPlan // neton.saga/SerialSagaActivation.plan.<get-plan>|<get-plan>(){}[0]
+    final val receiptId // neton.saga/SerialSagaActivation.receiptId|{}receiptId[0]
+        final fun <get-receiptId>(): kotlin/String // neton.saga/SerialSagaActivation.receiptId.<get-receiptId>|<get-receiptId>(){}[0]
+    final val retirementId // neton.saga/SerialSagaActivation.retirementId|{}retirementId[0]
+        final fun <get-retirementId>(): kotlin/String // neton.saga/SerialSagaActivation.retirementId.<get-retirementId>|<get-retirementId>(){}[0]
+    final val timerDependencyEvidence // neton.saga/SerialSagaActivation.timerDependencyEvidence|{}timerDependencyEvidence[0]
+        final fun <get-timerDependencyEvidence>(): kotlin.collections/List<neton.durable/TimerActivationReceipt> // neton.saga/SerialSagaActivation.timerDependencyEvidence.<get-timerDependencyEvidence>|<get-timerDependencyEvidence>(){}[0]
+
+    final fun component1(): neton.saga/SerialSagaMigrationPlan // neton.saga/SerialSagaActivation.component1|component1(){}[0]
+    final fun component2(): kotlin/String // neton.saga/SerialSagaActivation.component2|component2(){}[0]
+    final fun component3(): kotlin/String // neton.saga/SerialSagaActivation.component3|component3(){}[0]
+    final fun component4(): kotlin/String // neton.saga/SerialSagaActivation.component4|component4(){}[0]
+    final fun component5(): kotlin.collections/List<neton.durable/MigrationActivationReceipt> // neton.saga/SerialSagaActivation.component5|component5(){}[0]
+    final fun component6(): kotlin.collections/List<neton.durable/TimerActivationReceipt> // neton.saga/SerialSagaActivation.component6|component6(){}[0]
+    final fun copy(neton.saga/SerialSagaMigrationPlan = ..., kotlin/String = ..., kotlin/String = ..., kotlin/String = ..., kotlin.collections/List<neton.durable/MigrationActivationReceipt> = ..., kotlin.collections/List<neton.durable/TimerActivationReceipt> = ...): neton.saga/SerialSagaActivation // neton.saga/SerialSagaActivation.copy|copy(neton.saga.SerialSagaMigrationPlan;kotlin.String;kotlin.String;kotlin.String;kotlin.collections.List<neton.durable.MigrationActivationReceipt>;kotlin.collections.List<neton.durable.TimerActivationReceipt>){}[0]
+    final fun equals(kotlin/Any?): kotlin/Boolean // neton.saga/SerialSagaActivation.equals|equals(kotlin.Any?){}[0]
+    final fun hashCode(): kotlin/Int // neton.saga/SerialSagaActivation.hashCode|hashCode(){}[0]
+    final fun toString(): kotlin/String // neton.saga/SerialSagaActivation.toString|toString(){}[0]
+
+    final object $serializer : kotlinx.serialization.internal/GeneratedSerializer<neton.saga/SerialSagaActivation> { // neton.saga/SerialSagaActivation.$serializer|null[0]
+        final val descriptor // neton.saga/SerialSagaActivation.$serializer.descriptor|{}descriptor[0]
+            final fun <get-descriptor>(): kotlinx.serialization.descriptors/SerialDescriptor // neton.saga/SerialSagaActivation.$serializer.descriptor.<get-descriptor>|<get-descriptor>(){}[0]
+
+        final fun childSerializers(): kotlin/Array<kotlinx.serialization/KSerializer<*>> // neton.saga/SerialSagaActivation.$serializer.childSerializers|childSerializers(){}[0]
+        final fun deserialize(kotlinx.serialization.encoding/Decoder): neton.saga/SerialSagaActivation // neton.saga/SerialSagaActivation.$serializer.deserialize|deserialize(kotlinx.serialization.encoding.Decoder){}[0]
+        final fun serialize(kotlinx.serialization.encoding/Encoder, neton.saga/SerialSagaActivation) // neton.saga/SerialSagaActivation.$serializer.serialize|serialize(kotlinx.serialization.encoding.Encoder;neton.saga.SerialSagaActivation){}[0]
+    }
+
+    final object Companion { // neton.saga/SerialSagaActivation.Companion|null[0]
+        final val $childSerializers // neton.saga/SerialSagaActivation.Companion.$childSerializers|{}$childSerializers[0]
+
+        final fun serializer(): kotlinx.serialization/KSerializer<neton.saga/SerialSagaActivation> // neton.saga/SerialSagaActivation.Companion.serializer|serializer(){}[0]
+    }
+}
+
+final class neton.saga/SerialSagaArchive { // neton.saga/SerialSagaArchive|null[0]
+    constructor <init>(neton.database.api/DbContext, neton.saga/SagaStartScope, kotlin/Long) // neton.saga/SerialSagaArchive.<init>|<init>(neton.database.api.DbContext;neton.saga.SagaStartScope;kotlin.Long){}[0]
+    constructor <init>(neton.database.api/DbContext, neton.saga/SagaStartScope, kotlin/Long, kotlin/Long) // neton.saga/SerialSagaArchive.<init>|<init>(neton.database.api.DbContext;neton.saga.SagaStartScope;kotlin.Long;kotlin.Long){}[0]
+
+    final suspend fun archive(neton.saga/SerialSagaArchiveCommand, kotlin/String, kotlin.coroutines/SuspendFunction0<kotlin/Boolean>): neton.durable/CommandReceipt // neton.saga/SerialSagaArchive.archive|archive(neton.saga.SerialSagaArchiveCommand;kotlin.String;kotlin.coroutines.SuspendFunction0<kotlin.Boolean>){}[0]
+    final suspend fun findArchive(neton.saga/SerialSagaArchiveCommand, kotlin/String, kotlin.coroutines/SuspendFunction0<kotlin/Boolean>): neton.durable/CommandReceipt? // neton.saga/SerialSagaArchive.findArchive|findArchive(neton.saga.SerialSagaArchiveCommand;kotlin.String;kotlin.coroutines.SuspendFunction0<kotlin.Boolean>){}[0]
+}
+
+final class neton.saga/SerialSagaArchiveCommand { // neton.saga/SerialSagaArchiveCommand|null[0]
+    constructor <init>(kotlin/String, kotlin/String, kotlin/Int) // neton.saga/SerialSagaArchiveCommand.<init>|<init>(kotlin.String;kotlin.String;kotlin.Int){}[0]
+
+    final val commandId // neton.saga/SerialSagaArchiveCommand.commandId|{}commandId[0]
+        final fun <get-commandId>(): kotlin/String // neton.saga/SerialSagaArchiveCommand.commandId.<get-commandId>|<get-commandId>(){}[0]
+    final val expectedRevision // neton.saga/SerialSagaArchiveCommand.expectedRevision|{}expectedRevision[0]
+        final fun <get-expectedRevision>(): kotlin/Int // neton.saga/SerialSagaArchiveCommand.expectedRevision.<get-expectedRevision>|<get-expectedRevision>(){}[0]
+    final val sagaId // neton.saga/SerialSagaArchiveCommand.sagaId|{}sagaId[0]
+        final fun <get-sagaId>(): kotlin/String // neton.saga/SerialSagaArchiveCommand.sagaId.<get-sagaId>|<get-sagaId>(){}[0]
+
+    final fun component1(): kotlin/String // neton.saga/SerialSagaArchiveCommand.component1|component1(){}[0]
+    final fun component2(): kotlin/String // neton.saga/SerialSagaArchiveCommand.component2|component2(){}[0]
+    final fun component3(): kotlin/Int // neton.saga/SerialSagaArchiveCommand.component3|component3(){}[0]
+    final fun copy(kotlin/String = ..., kotlin/String = ..., kotlin/Int = ...): neton.saga/SerialSagaArchiveCommand // neton.saga/SerialSagaArchiveCommand.copy|copy(kotlin.String;kotlin.String;kotlin.Int){}[0]
+    final fun equals(kotlin/Any?): kotlin/Boolean // neton.saga/SerialSagaArchiveCommand.equals|equals(kotlin.Any?){}[0]
+    final fun hashCode(): kotlin/Int // neton.saga/SerialSagaArchiveCommand.hashCode|hashCode(){}[0]
+    final fun toString(): kotlin/String // neton.saga/SerialSagaArchiveCommand.toString|toString(){}[0]
+
+    final object $serializer : kotlinx.serialization.internal/GeneratedSerializer<neton.saga/SerialSagaArchiveCommand> { // neton.saga/SerialSagaArchiveCommand.$serializer|null[0]
+        final val descriptor // neton.saga/SerialSagaArchiveCommand.$serializer.descriptor|{}descriptor[0]
+            final fun <get-descriptor>(): kotlinx.serialization.descriptors/SerialDescriptor // neton.saga/SerialSagaArchiveCommand.$serializer.descriptor.<get-descriptor>|<get-descriptor>(){}[0]
+
+        final fun childSerializers(): kotlin/Array<kotlinx.serialization/KSerializer<*>> // neton.saga/SerialSagaArchiveCommand.$serializer.childSerializers|childSerializers(){}[0]
+        final fun deserialize(kotlinx.serialization.encoding/Decoder): neton.saga/SerialSagaArchiveCommand // neton.saga/SerialSagaArchiveCommand.$serializer.deserialize|deserialize(kotlinx.serialization.encoding.Decoder){}[0]
+        final fun serialize(kotlinx.serialization.encoding/Encoder, neton.saga/SerialSagaArchiveCommand) // neton.saga/SerialSagaArchiveCommand.$serializer.serialize|serialize(kotlinx.serialization.encoding.Encoder;neton.saga.SerialSagaArchiveCommand){}[0]
+    }
+
+    final object Companion { // neton.saga/SerialSagaArchiveCommand.Companion|null[0]
+        final fun serializer(): kotlinx.serialization/KSerializer<neton.saga/SerialSagaArchiveCommand> // neton.saga/SerialSagaArchiveCommand.Companion.serializer|serializer(){}[0]
+    }
+}
+
+final class neton.saga/SerialSagaAuthorityRead { // neton.saga/SerialSagaAuthorityRead|null[0]
+    constructor <init>(neton.database.api/DbContext, neton.saga/SerialSagaMigrationPlan, kotlin.collections/List<kotlin/String>, kotlin.coroutines/SuspendFunction1<neton.saga/SerialSagaMigrationPlan, neton.saga/SerialSagaRetirementProof?>) // neton.saga/SerialSagaAuthorityRead.<init>|<init>(neton.database.api.DbContext;neton.saga.SerialSagaMigrationPlan;kotlin.collections.List<kotlin.String>;kotlin.coroutines.SuspendFunction1<neton.saga.SerialSagaMigrationPlan,neton.saga.SerialSagaRetirementProof?>){}[0]
+    constructor <init>(neton.database.api/DbContext, neton.saga/SerialSagaMigrationPlan, kotlin.coroutines/SuspendFunction1<neton.saga/SerialSagaMigrationPlan, neton.saga/SerialSagaRetirementProof?>) // neton.saga/SerialSagaAuthorityRead.<init>|<init>(neton.database.api.DbContext;neton.saga.SerialSagaMigrationPlan;kotlin.coroutines.SuspendFunction1<neton.saga.SerialSagaMigrationPlan,neton.saga.SerialSagaRetirementProof?>){}[0]
+
+    final suspend fun awaitStartTerminal(kotlin/String, kotlin/String, kotlin/Long, kotlin.coroutines/SuspendFunction0<kotlin/Boolean>): neton.saga/SerialSagaAuthorityStatus // neton.saga/SerialSagaAuthorityRead.awaitStartTerminal|awaitStartTerminal(kotlin.String;kotlin.String;kotlin.Long;kotlin.coroutines.SuspendFunction0<kotlin.Boolean>){}[0]
+    final suspend fun awaitTerminal(kotlin/String, kotlin/Long, kotlin.coroutines/SuspendFunction0<kotlin/Boolean>): neton.saga/SerialSagaAuthorityStatus // neton.saga/SerialSagaAuthorityRead.awaitTerminal|awaitTerminal(kotlin.String;kotlin.Long;kotlin.coroutines.SuspendFunction0<kotlin.Boolean>){}[0]
+    final suspend fun findManagementAudit(neton.saga/SerialSagaCommandKey, kotlin/String, kotlin.coroutines/SuspendFunction0<kotlin/Boolean>): neton.durable/AuthorityLookup<neton.saga/SerialSagaManagementAudit> // neton.saga/SerialSagaAuthorityRead.findManagementAudit|findManagementAudit(neton.saga.SerialSagaCommandKey;kotlin.String;kotlin.coroutines.SuspendFunction0<kotlin.Boolean>){}[0]
+    final suspend fun findStart(kotlin/String, kotlin/String, kotlin.coroutines/SuspendFunction0<kotlin/Boolean>): neton.saga/SerialSagaAuthorityStatus // neton.saga/SerialSagaAuthorityRead.findStart|findStart(kotlin.String;kotlin.String;kotlin.coroutines.SuspendFunction0<kotlin.Boolean>){}[0]
+    final suspend fun managementAudit(kotlin/String, kotlin/String, kotlin.coroutines/SuspendFunction0<kotlin/Boolean>): neton.durable/AuthorityLookup<neton.saga/SerialSagaManagementAudit> // neton.saga/SerialSagaAuthorityRead.managementAudit|managementAudit(kotlin.String;kotlin.String;kotlin.coroutines.SuspendFunction0<kotlin.Boolean>){}[0]
+    final suspend fun status(kotlin/String, kotlin.coroutines/SuspendFunction0<kotlin/Boolean>): neton.saga/SerialSagaAuthorityStatus // neton.saga/SerialSagaAuthorityRead.status|status(kotlin.String;kotlin.coroutines.SuspendFunction0<kotlin.Boolean>){}[0]
+}
+
+final class neton.saga/SerialSagaAuthorityView { // neton.saga/SerialSagaAuthorityView|null[0]
+    constructor <init>(kotlin/String, kotlin/String, kotlin/Int, kotlin/Int, neton.saga/SerialSagaState, kotlin/String?, kotlin/Long) // neton.saga/SerialSagaAuthorityView.<init>|<init>(kotlin.String;kotlin.String;kotlin.Int;kotlin.Int;neton.saga.SerialSagaState;kotlin.String?;kotlin.Long){}[0]
+
+    final val currentInvocationId // neton.saga/SerialSagaAuthorityView.currentInvocationId|{}currentInvocationId[0]
+        final fun <get-currentInvocationId>(): kotlin/String? // neton.saga/SerialSagaAuthorityView.currentInvocationId.<get-currentInvocationId>|<get-currentInvocationId>(){}[0]
+    final val flow // neton.saga/SerialSagaAuthorityView.flow|{}flow[0]
+        final fun <get-flow>(): kotlin/String // neton.saga/SerialSagaAuthorityView.flow.<get-flow>|<get-flow>(){}[0]
+    final val flowVersion // neton.saga/SerialSagaAuthorityView.flowVersion|{}flowVersion[0]
+        final fun <get-flowVersion>(): kotlin/Int // neton.saga/SerialSagaAuthorityView.flowVersion.<get-flowVersion>|<get-flowVersion>(){}[0]
+    final val revision // neton.saga/SerialSagaAuthorityView.revision|{}revision[0]
+        final fun <get-revision>(): kotlin/Int // neton.saga/SerialSagaAuthorityView.revision.<get-revision>|<get-revision>(){}[0]
+    final val sagaId // neton.saga/SerialSagaAuthorityView.sagaId|{}sagaId[0]
+        final fun <get-sagaId>(): kotlin/String // neton.saga/SerialSagaAuthorityView.sagaId.<get-sagaId>|<get-sagaId>(){}[0]
+    final val state // neton.saga/SerialSagaAuthorityView.state|{}state[0]
+        final fun <get-state>(): neton.saga/SerialSagaState // neton.saga/SerialSagaAuthorityView.state.<get-state>|<get-state>(){}[0]
+    final val writerEpoch // neton.saga/SerialSagaAuthorityView.writerEpoch|{}writerEpoch[0]
+        final fun <get-writerEpoch>(): kotlin/Long // neton.saga/SerialSagaAuthorityView.writerEpoch.<get-writerEpoch>|<get-writerEpoch>(){}[0]
+
+    final fun component1(): kotlin/String // neton.saga/SerialSagaAuthorityView.component1|component1(){}[0]
+    final fun component2(): kotlin/String // neton.saga/SerialSagaAuthorityView.component2|component2(){}[0]
+    final fun component3(): kotlin/Int // neton.saga/SerialSagaAuthorityView.component3|component3(){}[0]
+    final fun component4(): kotlin/Int // neton.saga/SerialSagaAuthorityView.component4|component4(){}[0]
+    final fun component5(): neton.saga/SerialSagaState // neton.saga/SerialSagaAuthorityView.component5|component5(){}[0]
+    final fun component6(): kotlin/String? // neton.saga/SerialSagaAuthorityView.component6|component6(){}[0]
+    final fun component7(): kotlin/Long // neton.saga/SerialSagaAuthorityView.component7|component7(){}[0]
+    final fun copy(kotlin/String = ..., kotlin/String = ..., kotlin/Int = ..., kotlin/Int = ..., neton.saga/SerialSagaState = ..., kotlin/String? = ..., kotlin/Long = ...): neton.saga/SerialSagaAuthorityView // neton.saga/SerialSagaAuthorityView.copy|copy(kotlin.String;kotlin.String;kotlin.Int;kotlin.Int;neton.saga.SerialSagaState;kotlin.String?;kotlin.Long){}[0]
+    final fun equals(kotlin/Any?): kotlin/Boolean // neton.saga/SerialSagaAuthorityView.equals|equals(kotlin.Any?){}[0]
+    final fun hashCode(): kotlin/Int // neton.saga/SerialSagaAuthorityView.hashCode|hashCode(){}[0]
+    final fun toString(): kotlin/String // neton.saga/SerialSagaAuthorityView.toString|toString(){}[0]
+
+    final object $serializer : kotlinx.serialization.internal/GeneratedSerializer<neton.saga/SerialSagaAuthorityView> { // neton.saga/SerialSagaAuthorityView.$serializer|null[0]
+        final val descriptor // neton.saga/SerialSagaAuthorityView.$serializer.descriptor|{}descriptor[0]
+            final fun <get-descriptor>(): kotlinx.serialization.descriptors/SerialDescriptor // neton.saga/SerialSagaAuthorityView.$serializer.descriptor.<get-descriptor>|<get-descriptor>(){}[0]
+
+        final fun childSerializers(): kotlin/Array<kotlinx.serialization/KSerializer<*>> // neton.saga/SerialSagaAuthorityView.$serializer.childSerializers|childSerializers(){}[0]
+        final fun deserialize(kotlinx.serialization.encoding/Decoder): neton.saga/SerialSagaAuthorityView // neton.saga/SerialSagaAuthorityView.$serializer.deserialize|deserialize(kotlinx.serialization.encoding.Decoder){}[0]
+        final fun serialize(kotlinx.serialization.encoding/Encoder, neton.saga/SerialSagaAuthorityView) // neton.saga/SerialSagaAuthorityView.$serializer.serialize|serialize(kotlinx.serialization.encoding.Encoder;neton.saga.SerialSagaAuthorityView){}[0]
+    }
+
+    final object Companion { // neton.saga/SerialSagaAuthorityView.Companion|null[0]
+        final val $childSerializers // neton.saga/SerialSagaAuthorityView.Companion.$childSerializers|{}$childSerializers[0]
+
+        final fun serializer(): kotlinx.serialization/KSerializer<neton.saga/SerialSagaAuthorityView> // neton.saga/SerialSagaAuthorityView.Companion.serializer|serializer(){}[0]
+    }
+}
+
+final class neton.saga/SerialSagaCapacity { // neton.saga/SerialSagaCapacity|null[0]
+    constructor <init>(kotlin/String, neton.saga/SerialSagaCapacityLimits, neton.saga/SerialSagaCapacityLimits) // neton.saga/SerialSagaCapacity.<init>|<init>(kotlin.String;neton.saga.SerialSagaCapacityLimits;neton.saga.SerialSagaCapacityLimits){}[0]
+
+    final suspend fun <#A1: kotlin/Any?> withGate(neton.database.api/DbContext, kotlin.coroutines/SuspendFunction1<neton.saga/SerialSagaCapacity.Gate, #A1>): #A1 // neton.saga/SerialSagaCapacity.withGate|withGate(neton.database.api.DbContext;kotlin.coroutines.SuspendFunction1<neton.saga.SerialSagaCapacity.Gate,0:0>){0§<kotlin.Any?>}[0]
+
+    final inner class Gate { // neton.saga/SerialSagaCapacity.Gate|null[0]
+        final suspend fun availableWorkerLanes(): kotlin.collections/Set<neton.saga/RecoveryQueueLane> // neton.saga/SerialSagaCapacity.Gate.availableWorkerLanes|availableWorkerLanes(){}[0]
+        final suspend fun hasLiveWorker(kotlin/String): kotlin/Boolean // neton.saga/SerialSagaCapacity.Gate.hasLiveWorker|hasLiveWorker(kotlin.String){}[0]
+        final suspend fun pendingLane(kotlin/String): neton.saga/RecoveryQueueLane? // neton.saga/SerialSagaCapacity.Gate.pendingLane|pendingLane(kotlin.String){}[0]
+        final suspend fun releasePending(kotlin/String): kotlin/Boolean // neton.saga/SerialSagaCapacity.Gate.releasePending|releasePending(kotlin.String){}[0]
+        final suspend fun releaseWorker(neton.saga/SerialSagaWorkerPermit): kotlin/Boolean // neton.saga/SerialSagaCapacity.Gate.releaseWorker|releaseWorker(neton.saga.SerialSagaWorkerPermit){}[0]
+        final suspend fun reservePending(kotlin/String, neton.saga/RecoveryQueueLane) // neton.saga/SerialSagaCapacity.Gate.reservePending|reservePending(kotlin.String;neton.saga.RecoveryQueueLane){}[0]
+        final suspend fun tryAcquireWorker(kotlin/String, kotlin/Int, neton.saga/RecoveryQueueLane, kotlin/Long): neton.saga/SerialSagaWorkerPermit? // neton.saga/SerialSagaCapacity.Gate.tryAcquireWorker|tryAcquireWorker(kotlin.String;kotlin.Int;neton.saga.RecoveryQueueLane;kotlin.Long){}[0]
+    }
+}
+
+final class neton.saga/SerialSagaCapacityLimits { // neton.saga/SerialSagaCapacityLimits|null[0]
+    constructor <init>(kotlin/Int, kotlin/Int, kotlin/Int) // neton.saga/SerialSagaCapacityLimits.<init>|<init>(kotlin.Int;kotlin.Int;kotlin.Int){}[0]
+
+    final val compensationReserve // neton.saga/SerialSagaCapacityLimits.compensationReserve|{}compensationReserve[0]
+        final fun <get-compensationReserve>(): kotlin/Int // neton.saga/SerialSagaCapacityLimits.compensationReserve.<get-compensationReserve>|<get-compensationReserve>(){}[0]
+    final val physical // neton.saga/SerialSagaCapacityLimits.physical|{}physical[0]
+        final fun <get-physical>(): kotlin/Int // neton.saga/SerialSagaCapacityLimits.physical.<get-physical>|<get-physical>(){}[0]
+    final val resultReserve // neton.saga/SerialSagaCapacityLimits.resultReserve|{}resultReserve[0]
+        final fun <get-resultReserve>(): kotlin/Int // neton.saga/SerialSagaCapacityLimits.resultReserve.<get-resultReserve>|<get-resultReserve>(){}[0]
+
+    final fun component1(): kotlin/Int // neton.saga/SerialSagaCapacityLimits.component1|component1(){}[0]
+    final fun component2(): kotlin/Int // neton.saga/SerialSagaCapacityLimits.component2|component2(){}[0]
+    final fun component3(): kotlin/Int // neton.saga/SerialSagaCapacityLimits.component3|component3(){}[0]
+    final fun copy(kotlin/Int = ..., kotlin/Int = ..., kotlin/Int = ...): neton.saga/SerialSagaCapacityLimits // neton.saga/SerialSagaCapacityLimits.copy|copy(kotlin.Int;kotlin.Int;kotlin.Int){}[0]
+    final fun equals(kotlin/Any?): kotlin/Boolean // neton.saga/SerialSagaCapacityLimits.equals|equals(kotlin.Any?){}[0]
+    final fun hashCode(): kotlin/Int // neton.saga/SerialSagaCapacityLimits.hashCode|hashCode(){}[0]
+    final fun toString(): kotlin/String // neton.saga/SerialSagaCapacityLimits.toString|toString(){}[0]
+}
+
+final class neton.saga/SerialSagaCapacityProfileMismatch : kotlin/IllegalStateException { // neton.saga/SerialSagaCapacityProfileMismatch|null[0]
+    constructor <init>() // neton.saga/SerialSagaCapacityProfileMismatch.<init>|<init>(){}[0]
+}
+
+final class neton.saga/SerialSagaDefinition { // neton.saga/SerialSagaDefinition|null[0]
+    constructor <init>(kotlin/String, kotlin/Int, neton.saga/SagaPayloadSchema, kotlin.collections/List<neton.saga/SerialSagaStep>) // neton.saga/SerialSagaDefinition.<init>|<init>(kotlin.String;kotlin.Int;neton.saga.SagaPayloadSchema;kotlin.collections.List<neton.saga.SerialSagaStep>){}[0]
+
+    final val flow // neton.saga/SerialSagaDefinition.flow|{}flow[0]
+        final fun <get-flow>(): kotlin/String // neton.saga/SerialSagaDefinition.flow.<get-flow>|<get-flow>(){}[0]
+    final val inputSchema // neton.saga/SerialSagaDefinition.inputSchema|{}inputSchema[0]
+        final fun <get-inputSchema>(): neton.saga/SagaPayloadSchema // neton.saga/SerialSagaDefinition.inputSchema.<get-inputSchema>|<get-inputSchema>(){}[0]
+    final val steps // neton.saga/SerialSagaDefinition.steps|{}steps[0]
+        final fun <get-steps>(): kotlin.collections/List<neton.saga/SerialSagaStep> // neton.saga/SerialSagaDefinition.steps.<get-steps>|<get-steps>(){}[0]
+    final val version // neton.saga/SerialSagaDefinition.version|{}version[0]
+        final fun <get-version>(): kotlin/Int // neton.saga/SerialSagaDefinition.version.<get-version>|<get-version>(){}[0]
+}
+
+final class neton.saga/SerialSagaInvocation { // neton.saga/SerialSagaInvocation|null[0]
+    constructor <init>(neton.saga/SagaStepIntent, kotlin/Int, neton.saga/SagaStepResult?, kotlin/Boolean) // neton.saga/SerialSagaInvocation.<init>|<init>(neton.saga.SagaStepIntent;kotlin.Int;neton.saga.SagaStepResult?;kotlin.Boolean){}[0]
+    constructor <init>(neton.saga/SagaStepIntent, kotlin/Int, neton.saga/SagaStepResult?, kotlin/Boolean, kotlin/Boolean) // neton.saga/SerialSagaInvocation.<init>|<init>(neton.saga.SagaStepIntent;kotlin.Int;neton.saga.SagaStepResult?;kotlin.Boolean;kotlin.Boolean){}[0]
+
+    final val abandoned // neton.saga/SerialSagaInvocation.abandoned|{}abandoned[0]
+        final fun <get-abandoned>(): kotlin/Boolean // neton.saga/SerialSagaInvocation.abandoned.<get-abandoned>|<get-abandoned>(){}[0]
+    final val attempts // neton.saga/SerialSagaInvocation.attempts|{}attempts[0]
+        final fun <get-attempts>(): kotlin/Int // neton.saga/SerialSagaInvocation.attempts.<get-attempts>|<get-attempts>(){}[0]
+    final val conflictingResultSeen // neton.saga/SerialSagaInvocation.conflictingResultSeen|{}conflictingResultSeen[0]
+        final fun <get-conflictingResultSeen>(): kotlin/Boolean // neton.saga/SerialSagaInvocation.conflictingResultSeen.<get-conflictingResultSeen>|<get-conflictingResultSeen>(){}[0]
+    final val intent // neton.saga/SerialSagaInvocation.intent|{}intent[0]
+        final fun <get-intent>(): neton.saga/SagaStepIntent // neton.saga/SerialSagaInvocation.intent.<get-intent>|<get-intent>(){}[0]
+    final val result // neton.saga/SerialSagaInvocation.result|{}result[0]
+        final fun <get-result>(): neton.saga/SagaStepResult? // neton.saga/SerialSagaInvocation.result.<get-result>|<get-result>(){}[0]
+
+    final fun component1(): neton.saga/SagaStepIntent // neton.saga/SerialSagaInvocation.component1|component1(){}[0]
+    final fun component2(): kotlin/Int // neton.saga/SerialSagaInvocation.component2|component2(){}[0]
+    final fun component3(): neton.saga/SagaStepResult? // neton.saga/SerialSagaInvocation.component3|component3(){}[0]
+    final fun component4(): kotlin/Boolean // neton.saga/SerialSagaInvocation.component4|component4(){}[0]
+    final fun component5(): kotlin/Boolean // neton.saga/SerialSagaInvocation.component5|component5(){}[0]
+    final fun copy(neton.saga/SagaStepIntent = ..., kotlin/Int = ..., neton.saga/SagaStepResult? = ..., kotlin/Boolean = ..., kotlin/Boolean = ...): neton.saga/SerialSagaInvocation // neton.saga/SerialSagaInvocation.copy|copy(neton.saga.SagaStepIntent;kotlin.Int;neton.saga.SagaStepResult?;kotlin.Boolean;kotlin.Boolean){}[0]
+    final fun equals(kotlin/Any?): kotlin/Boolean // neton.saga/SerialSagaInvocation.equals|equals(kotlin.Any?){}[0]
+    final fun hashCode(): kotlin/Int // neton.saga/SerialSagaInvocation.hashCode|hashCode(){}[0]
+    final fun toString(): kotlin/String // neton.saga/SerialSagaInvocation.toString|toString(){}[0]
+}
+
+final class neton.saga/SerialSagaMaintenanceBusy : kotlin/IllegalStateException { // neton.saga/SerialSagaMaintenanceBusy|null[0]
+    constructor <init>() // neton.saga/SerialSagaMaintenanceBusy.<init>|<init>(){}[0]
+}
+
+final class neton.saga/SerialSagaManagementAudit { // neton.saga/SerialSagaManagementAudit|null[0]
+    constructor <init>(neton.durable/CommandReceipt, kotlin/String, kotlin/Long) // neton.saga/SerialSagaManagementAudit.<init>|<init>(neton.durable.CommandReceipt;kotlin.String;kotlin.Long){}[0]
+
+    final val commandId // neton.saga/SerialSagaManagementAudit.commandId|{}commandId[0]
+        final fun <get-commandId>(): kotlin/String // neton.saga/SerialSagaManagementAudit.commandId.<get-commandId>|<get-commandId>(){}[0]
+    final val decidedAtEpochMillis // neton.saga/SerialSagaManagementAudit.decidedAtEpochMillis|{}decidedAtEpochMillis[0]
+        final fun <get-decidedAtEpochMillis>(): kotlin/Long // neton.saga/SerialSagaManagementAudit.decidedAtEpochMillis.<get-decidedAtEpochMillis>|<get-decidedAtEpochMillis>(){}[0]
+    final val receipt // neton.saga/SerialSagaManagementAudit.receipt|{}receipt[0]
+        final fun <get-receipt>(): neton.durable/CommandReceipt // neton.saga/SerialSagaManagementAudit.receipt.<get-receipt>|<get-receipt>(){}[0]
+
+    final fun component1(): neton.durable/CommandReceipt // neton.saga/SerialSagaManagementAudit.component1|component1(){}[0]
+    final fun component2(): kotlin/String // neton.saga/SerialSagaManagementAudit.component2|component2(){}[0]
+    final fun component3(): kotlin/Long // neton.saga/SerialSagaManagementAudit.component3|component3(){}[0]
+    final fun copy(neton.durable/CommandReceipt = ..., kotlin/String = ..., kotlin/Long = ...): neton.saga/SerialSagaManagementAudit // neton.saga/SerialSagaManagementAudit.copy|copy(neton.durable.CommandReceipt;kotlin.String;kotlin.Long){}[0]
+    final fun equals(kotlin/Any?): kotlin/Boolean // neton.saga/SerialSagaManagementAudit.equals|equals(kotlin.Any?){}[0]
+    final fun hashCode(): kotlin/Int // neton.saga/SerialSagaManagementAudit.hashCode|hashCode(){}[0]
+    final fun toString(): kotlin/String // neton.saga/SerialSagaManagementAudit.toString|toString(){}[0]
+}
+
+final class neton.saga/SerialSagaMigration { // neton.saga/SerialSagaMigration|null[0]
+    constructor <init>(neton.database.api/DbContext, neton.saga/SerialSagaMigrationEndpoint) // neton.saga/SerialSagaMigration.<init>|<init>(neton.database.api.DbContext;neton.saga.SerialSagaMigrationEndpoint){}[0]
+    constructor <init>(neton.database.api/DbContext, neton.saga/SerialSagaMigrationEndpoint, neton.saga/SerialSagaCapacity?) // neton.saga/SerialSagaMigration.<init>|<init>(neton.database.api.DbContext;neton.saga.SerialSagaMigrationEndpoint;neton.saga.SerialSagaCapacity?){}[0]
+    constructor <init>(neton.database.api/DbContext, neton.saga/SerialSagaMigrationEndpoint, neton.saga/SerialSagaCapacity?, kotlin.collections/List<kotlin/String>) // neton.saga/SerialSagaMigration.<init>|<init>(neton.database.api.DbContext;neton.saga.SerialSagaMigrationEndpoint;neton.saga.SerialSagaCapacity?;kotlin.collections.List<kotlin.String>){}[0]
+
+    final suspend fun activate(neton.saga/SerialSagaMigrationPlan, kotlin.coroutines/SuspendFunction1<neton.saga/SerialSagaMigrationPlan, neton.saga/SerialSagaRetirement?>): neton.saga/SerialSagaActivation? // neton.saga/SerialSagaMigration.activate|activate(neton.saga.SerialSagaMigrationPlan;kotlin.coroutines.SuspendFunction1<neton.saga.SerialSagaMigrationPlan,neton.saga.SerialSagaRetirement?>){}[0]
+    final suspend fun activateAfterDependencies(neton.saga/SerialSagaMigrationPlan, kotlin.coroutines/SuspendFunction1<neton.saga/SerialSagaMigrationPlan, neton.saga/SerialSagaRetirement?>, kotlin.coroutines/SuspendFunction1<neton.durable/MigrationGroupMember, neton.durable/MigrationActivationReceipt?>): neton.saga/SerialSagaActivation? // neton.saga/SerialSagaMigration.activateAfterDependencies|activateAfterDependencies(neton.saga.SerialSagaMigrationPlan;kotlin.coroutines.SuspendFunction1<neton.saga.SerialSagaMigrationPlan,neton.saga.SerialSagaRetirement?>;kotlin.coroutines.SuspendFunction1<neton.durable.MigrationGroupMember,neton.durable.MigrationActivationReceipt?>){}[0]
+    final suspend fun activateAfterDependencies(neton.saga/SerialSagaMigrationPlan, kotlin.coroutines/SuspendFunction1<neton.saga/SerialSagaMigrationPlan, neton.saga/SerialSagaRetirement?>, kotlin.coroutines/SuspendFunction1<neton.durable/MigrationGroupMember, neton.durable/MigrationActivationReceipt?>, kotlin.coroutines/SuspendFunction1<neton.durable/TimerMove, neton.durable/TimerActivationReceipt?>): neton.saga/SerialSagaActivation? // neton.saga/SerialSagaMigration.activateAfterDependencies|activateAfterDependencies(neton.saga.SerialSagaMigrationPlan;kotlin.coroutines.SuspendFunction1<neton.saga.SerialSagaMigrationPlan,neton.saga.SerialSagaRetirement?>;kotlin.coroutines.SuspendFunction1<neton.durable.MigrationGroupMember,neton.durable.MigrationActivationReceipt?>;kotlin.coroutines.SuspendFunction1<neton.durable.TimerMove,neton.durable.TimerActivationReceipt?>){}[0]
+    final suspend fun activation(neton.saga/SerialSagaMigrationPlan): neton.saga/SerialSagaActivation? // neton.saga/SerialSagaMigration.activation|activation(neton.saga.SerialSagaMigrationPlan){}[0]
+    final suspend fun freeze(neton.saga/SerialSagaMigrationPlan, kotlin.coroutines/SuspendFunction1<neton.saga/SerialSagaMigrationPlan, neton.saga/SerialSagaReservation?>): neton.saga/SerialSagaRetirement? // neton.saga/SerialSagaMigration.freeze|freeze(neton.saga.SerialSagaMigrationPlan;kotlin.coroutines.SuspendFunction1<neton.saga.SerialSagaMigrationPlan,neton.saga.SerialSagaReservation?>){}[0]
+    final suspend fun prepareNextSource(neton.saga/SerialSagaMigrationPlan, neton.saga/SerialSagaActivation): kotlin/Boolean // neton.saga/SerialSagaMigration.prepareNextSource|prepareNextSource(neton.saga.SerialSagaMigrationPlan;neton.saga.SerialSagaActivation){}[0]
+    final suspend fun prepareSource(neton.saga/SerialSagaMigrationPlan): kotlin/Boolean // neton.saga/SerialSagaMigration.prepareSource|prepareSource(neton.saga.SerialSagaMigrationPlan){}[0]
+    final suspend fun reservation(neton.saga/SerialSagaMigrationPlan): neton.saga/SerialSagaReservation? // neton.saga/SerialSagaMigration.reservation|reservation(neton.saga.SerialSagaMigrationPlan){}[0]
+    final suspend fun reserve(neton.saga/SerialSagaMigrationPlan): kotlin/Boolean // neton.saga/SerialSagaMigration.reserve|reserve(neton.saga.SerialSagaMigrationPlan){}[0]
+    final suspend fun retirement(neton.saga/SerialSagaMigrationPlan): neton.saga/SerialSagaRetirement? // neton.saga/SerialSagaMigration.retirement|retirement(neton.saga.SerialSagaMigrationPlan){}[0]
+}
+
+final class neton.saga/SerialSagaMigrationEndpoint { // neton.saga/SerialSagaMigrationEndpoint|null[0]
+    constructor <init>(kotlin/String, kotlin/String, kotlin/Long) // neton.saga/SerialSagaMigrationEndpoint.<init>|<init>(kotlin.String;kotlin.String;kotlin.Long){}[0]
+
+    final val epoch // neton.saga/SerialSagaMigrationEndpoint.epoch|{}epoch[0]
+        final fun <get-epoch>(): kotlin/Long // neton.saga/SerialSagaMigrationEndpoint.epoch.<get-epoch>|<get-epoch>(){}[0]
+    final val incarnation // neton.saga/SerialSagaMigrationEndpoint.incarnation|{}incarnation[0]
+        final fun <get-incarnation>(): kotlin/String // neton.saga/SerialSagaMigrationEndpoint.incarnation.<get-incarnation>|<get-incarnation>(){}[0]
+    final val resource // neton.saga/SerialSagaMigrationEndpoint.resource|{}resource[0]
+        final fun <get-resource>(): kotlin/String // neton.saga/SerialSagaMigrationEndpoint.resource.<get-resource>|<get-resource>(){}[0]
+
+    final fun component1(): kotlin/String // neton.saga/SerialSagaMigrationEndpoint.component1|component1(){}[0]
+    final fun component2(): kotlin/String // neton.saga/SerialSagaMigrationEndpoint.component2|component2(){}[0]
+    final fun component3(): kotlin/Long // neton.saga/SerialSagaMigrationEndpoint.component3|component3(){}[0]
+    final fun copy(kotlin/String = ..., kotlin/String = ..., kotlin/Long = ...): neton.saga/SerialSagaMigrationEndpoint // neton.saga/SerialSagaMigrationEndpoint.copy|copy(kotlin.String;kotlin.String;kotlin.Long){}[0]
+    final fun equals(kotlin/Any?): kotlin/Boolean // neton.saga/SerialSagaMigrationEndpoint.equals|equals(kotlin.Any?){}[0]
+    final fun hashCode(): kotlin/Int // neton.saga/SerialSagaMigrationEndpoint.hashCode|hashCode(){}[0]
+    final fun toString(): kotlin/String // neton.saga/SerialSagaMigrationEndpoint.toString|toString(){}[0]
+
+    final object $serializer : kotlinx.serialization.internal/GeneratedSerializer<neton.saga/SerialSagaMigrationEndpoint> { // neton.saga/SerialSagaMigrationEndpoint.$serializer|null[0]
+        final val descriptor // neton.saga/SerialSagaMigrationEndpoint.$serializer.descriptor|{}descriptor[0]
+            final fun <get-descriptor>(): kotlinx.serialization.descriptors/SerialDescriptor // neton.saga/SerialSagaMigrationEndpoint.$serializer.descriptor.<get-descriptor>|<get-descriptor>(){}[0]
+
+        final fun childSerializers(): kotlin/Array<kotlinx.serialization/KSerializer<*>> // neton.saga/SerialSagaMigrationEndpoint.$serializer.childSerializers|childSerializers(){}[0]
+        final fun deserialize(kotlinx.serialization.encoding/Decoder): neton.saga/SerialSagaMigrationEndpoint // neton.saga/SerialSagaMigrationEndpoint.$serializer.deserialize|deserialize(kotlinx.serialization.encoding.Decoder){}[0]
+        final fun serialize(kotlinx.serialization.encoding/Encoder, neton.saga/SerialSagaMigrationEndpoint) // neton.saga/SerialSagaMigrationEndpoint.$serializer.serialize|serialize(kotlinx.serialization.encoding.Encoder;neton.saga.SerialSagaMigrationEndpoint){}[0]
+    }
+
+    final object Companion { // neton.saga/SerialSagaMigrationEndpoint.Companion|null[0]
+        final fun serializer(): kotlinx.serialization/KSerializer<neton.saga/SerialSagaMigrationEndpoint> // neton.saga/SerialSagaMigrationEndpoint.Companion.serializer|serializer(){}[0]
+    }
+}
+
+final class neton.saga/SerialSagaMigrationPlan { // neton.saga/SerialSagaMigrationPlan|null[0]
+    constructor <init>(kotlin/String, neton.saga/SagaStartScope, neton.saga/SerialSagaMigrationEndpoint, neton.saga/SerialSagaMigrationEndpoint, kotlin.collections/List<kotlin/String>, kotlin/String? = ..., kotlin.collections/List<neton.durable/MigrationGroupMember> = ..., kotlin.collections/List<neton.durable/TimerMove> = ..., kotlin/String? = ..., kotlin.collections/List<kotlin/String> = ...) // neton.saga/SerialSagaMigrationPlan.<init>|<init>(kotlin.String;neton.saga.SagaStartScope;neton.saga.SerialSagaMigrationEndpoint;neton.saga.SerialSagaMigrationEndpoint;kotlin.collections.List<kotlin.String>;kotlin.String?;kotlin.collections.List<neton.durable.MigrationGroupMember>;kotlin.collections.List<neton.durable.TimerMove>;kotlin.String?;kotlin.collections.List<kotlin.String>){}[0]
+
+    final val businessTables // neton.saga/SerialSagaMigrationPlan.businessTables|{}businessTables[0]
+        final fun <get-businessTables>(): kotlin.collections/List<kotlin/String> // neton.saga/SerialSagaMigrationPlan.businessTables.<get-businessTables>|<get-businessTables>(){}[0]
+    final val capacityPool // neton.saga/SerialSagaMigrationPlan.capacityPool|{}capacityPool[0]
+        final fun <get-capacityPool>(): kotlin/String? // neton.saga/SerialSagaMigrationPlan.capacityPool.<get-capacityPool>|<get-capacityPool>(){}[0]
+    final val dependencies // neton.saga/SerialSagaMigrationPlan.dependencies|{}dependencies[0]
+        final fun <get-dependencies>(): kotlin.collections/List<neton.durable/MigrationGroupMember> // neton.saga/SerialSagaMigrationPlan.dependencies.<get-dependencies>|<get-dependencies>(){}[0]
+    final val dependencyGroup // neton.saga/SerialSagaMigrationPlan.dependencyGroup|{}dependencyGroup[0]
+        final fun <get-dependencyGroup>(): kotlin/String? // neton.saga/SerialSagaMigrationPlan.dependencyGroup.<get-dependencyGroup>|<get-dependencyGroup>(){}[0]
+    final val legacyCommandScopes // neton.saga/SerialSagaMigrationPlan.legacyCommandScopes|{}legacyCommandScopes[0]
+        final fun <get-legacyCommandScopes>(): kotlin.collections/List<kotlin/String> // neton.saga/SerialSagaMigrationPlan.legacyCommandScopes.<get-legacyCommandScopes>|<get-legacyCommandScopes>(){}[0]
+    final val migrationId // neton.saga/SerialSagaMigrationPlan.migrationId|{}migrationId[0]
+        final fun <get-migrationId>(): kotlin/String // neton.saga/SerialSagaMigrationPlan.migrationId.<get-migrationId>|<get-migrationId>(){}[0]
+    final val scope // neton.saga/SerialSagaMigrationPlan.scope|{}scope[0]
+        final fun <get-scope>(): neton.saga/SagaStartScope // neton.saga/SerialSagaMigrationPlan.scope.<get-scope>|<get-scope>(){}[0]
+    final val source // neton.saga/SerialSagaMigrationPlan.source|{}source[0]
+        final fun <get-source>(): neton.saga/SerialSagaMigrationEndpoint // neton.saga/SerialSagaMigrationPlan.source.<get-source>|<get-source>(){}[0]
+    final val target // neton.saga/SerialSagaMigrationPlan.target|{}target[0]
+        final fun <get-target>(): neton.saga/SerialSagaMigrationEndpoint // neton.saga/SerialSagaMigrationPlan.target.<get-target>|<get-target>(){}[0]
+    final val timerDependencies // neton.saga/SerialSagaMigrationPlan.timerDependencies|{}timerDependencies[0]
+        final fun <get-timerDependencies>(): kotlin.collections/List<neton.durable/TimerMove> // neton.saga/SerialSagaMigrationPlan.timerDependencies.<get-timerDependencies>|<get-timerDependencies>(){}[0]
+
+    final fun component1(): kotlin/String // neton.saga/SerialSagaMigrationPlan.component1|component1(){}[0]
+    final fun component10(): kotlin.collections/List<kotlin/String> // neton.saga/SerialSagaMigrationPlan.component10|component10(){}[0]
+    final fun component2(): neton.saga/SagaStartScope // neton.saga/SerialSagaMigrationPlan.component2|component2(){}[0]
+    final fun component3(): neton.saga/SerialSagaMigrationEndpoint // neton.saga/SerialSagaMigrationPlan.component3|component3(){}[0]
+    final fun component4(): neton.saga/SerialSagaMigrationEndpoint // neton.saga/SerialSagaMigrationPlan.component4|component4(){}[0]
+    final fun component5(): kotlin.collections/List<kotlin/String> // neton.saga/SerialSagaMigrationPlan.component5|component5(){}[0]
+    final fun component6(): kotlin/String? // neton.saga/SerialSagaMigrationPlan.component6|component6(){}[0]
+    final fun component7(): kotlin.collections/List<neton.durable/MigrationGroupMember> // neton.saga/SerialSagaMigrationPlan.component7|component7(){}[0]
+    final fun component8(): kotlin.collections/List<neton.durable/TimerMove> // neton.saga/SerialSagaMigrationPlan.component8|component8(){}[0]
+    final fun component9(): kotlin/String? // neton.saga/SerialSagaMigrationPlan.component9|component9(){}[0]
+    final fun copy(kotlin/String = ..., neton.saga/SagaStartScope = ..., neton.saga/SerialSagaMigrationEndpoint = ..., neton.saga/SerialSagaMigrationEndpoint = ..., kotlin.collections/List<kotlin/String> = ..., kotlin/String? = ..., kotlin.collections/List<neton.durable/MigrationGroupMember> = ..., kotlin.collections/List<neton.durable/TimerMove> = ..., kotlin/String? = ..., kotlin.collections/List<kotlin/String> = ...): neton.saga/SerialSagaMigrationPlan // neton.saga/SerialSagaMigrationPlan.copy|copy(kotlin.String;neton.saga.SagaStartScope;neton.saga.SerialSagaMigrationEndpoint;neton.saga.SerialSagaMigrationEndpoint;kotlin.collections.List<kotlin.String>;kotlin.String?;kotlin.collections.List<neton.durable.MigrationGroupMember>;kotlin.collections.List<neton.durable.TimerMove>;kotlin.String?;kotlin.collections.List<kotlin.String>){}[0]
+    final fun equals(kotlin/Any?): kotlin/Boolean // neton.saga/SerialSagaMigrationPlan.equals|equals(kotlin.Any?){}[0]
+    final fun hashCode(): kotlin/Int // neton.saga/SerialSagaMigrationPlan.hashCode|hashCode(){}[0]
+    final fun toString(): kotlin/String // neton.saga/SerialSagaMigrationPlan.toString|toString(){}[0]
+
+    final object $serializer : kotlinx.serialization.internal/GeneratedSerializer<neton.saga/SerialSagaMigrationPlan> { // neton.saga/SerialSagaMigrationPlan.$serializer|null[0]
+        final val descriptor // neton.saga/SerialSagaMigrationPlan.$serializer.descriptor|{}descriptor[0]
+            final fun <get-descriptor>(): kotlinx.serialization.descriptors/SerialDescriptor // neton.saga/SerialSagaMigrationPlan.$serializer.descriptor.<get-descriptor>|<get-descriptor>(){}[0]
+
+        final fun childSerializers(): kotlin/Array<kotlinx.serialization/KSerializer<*>> // neton.saga/SerialSagaMigrationPlan.$serializer.childSerializers|childSerializers(){}[0]
+        final fun deserialize(kotlinx.serialization.encoding/Decoder): neton.saga/SerialSagaMigrationPlan // neton.saga/SerialSagaMigrationPlan.$serializer.deserialize|deserialize(kotlinx.serialization.encoding.Decoder){}[0]
+        final fun serialize(kotlinx.serialization.encoding/Encoder, neton.saga/SerialSagaMigrationPlan) // neton.saga/SerialSagaMigrationPlan.$serializer.serialize|serialize(kotlinx.serialization.encoding.Encoder;neton.saga.SerialSagaMigrationPlan){}[0]
+    }
+
+    final object Companion { // neton.saga/SerialSagaMigrationPlan.Companion|null[0]
+        final val $childSerializers // neton.saga/SerialSagaMigrationPlan.Companion.$childSerializers|{}$childSerializers[0]
+
+        final fun serializer(): kotlinx.serialization/KSerializer<neton.saga/SerialSagaMigrationPlan> // neton.saga/SerialSagaMigrationPlan.Companion.serializer|serializer(){}[0]
+    }
+}
+
+final class neton.saga/SerialSagaPendingCapacityPaused : kotlin/IllegalStateException { // neton.saga/SerialSagaPendingCapacityPaused|null[0]
+    constructor <init>(neton.saga/RecoveryQueueLane, neton.saga/RecoveryQueuePause) // neton.saga/SerialSagaPendingCapacityPaused.<init>|<init>(neton.saga.RecoveryQueueLane;neton.saga.RecoveryQueuePause){}[0]
+
+    final val lane // neton.saga/SerialSagaPendingCapacityPaused.lane|{}lane[0]
+        final fun <get-lane>(): neton.saga/RecoveryQueueLane // neton.saga/SerialSagaPendingCapacityPaused.lane.<get-lane>|<get-lane>(){}[0]
+    final val reason // neton.saga/SerialSagaPendingCapacityPaused.reason|{}reason[0]
+        final fun <get-reason>(): neton.saga/RecoveryQueuePause // neton.saga/SerialSagaPendingCapacityPaused.reason.<get-reason>|<get-reason>(){}[0]
+}
+
+final class neton.saga/SerialSagaRecoveryCommand { // neton.saga/SerialSagaRecoveryCommand|null[0]
+    constructor <init>(kotlin/String, kotlin/Int, neton.saga/SagaInvocationRef, neton.saga/SagaStepResult, kotlin/String) // neton.saga/SerialSagaRecoveryCommand.<init>|<init>(kotlin.String;kotlin.Int;neton.saga.SagaInvocationRef;neton.saga.SagaStepResult;kotlin.String){}[0]
+
+    final val commandId // neton.saga/SerialSagaRecoveryCommand.commandId|{}commandId[0]
+        final fun <get-commandId>(): kotlin/String // neton.saga/SerialSagaRecoveryCommand.commandId.<get-commandId>|<get-commandId>(){}[0]
+    final val evidenceId // neton.saga/SerialSagaRecoveryCommand.evidenceId|{}evidenceId[0]
+        final fun <get-evidenceId>(): kotlin/String // neton.saga/SerialSagaRecoveryCommand.evidenceId.<get-evidenceId>|<get-evidenceId>(){}[0]
+    final val expectedRevision // neton.saga/SerialSagaRecoveryCommand.expectedRevision|{}expectedRevision[0]
+        final fun <get-expectedRevision>(): kotlin/Int // neton.saga/SerialSagaRecoveryCommand.expectedRevision.<get-expectedRevision>|<get-expectedRevision>(){}[0]
+    final val ref // neton.saga/SerialSagaRecoveryCommand.ref|{}ref[0]
+        final fun <get-ref>(): neton.saga/SagaInvocationRef // neton.saga/SerialSagaRecoveryCommand.ref.<get-ref>|<get-ref>(){}[0]
+    final val result // neton.saga/SerialSagaRecoveryCommand.result|{}result[0]
+        final fun <get-result>(): neton.saga/SagaStepResult // neton.saga/SerialSagaRecoveryCommand.result.<get-result>|<get-result>(){}[0]
+
+    final fun component1(): kotlin/String // neton.saga/SerialSagaRecoveryCommand.component1|component1(){}[0]
+    final fun component2(): kotlin/Int // neton.saga/SerialSagaRecoveryCommand.component2|component2(){}[0]
+    final fun component3(): neton.saga/SagaInvocationRef // neton.saga/SerialSagaRecoveryCommand.component3|component3(){}[0]
+    final fun component4(): neton.saga/SagaStepResult // neton.saga/SerialSagaRecoveryCommand.component4|component4(){}[0]
+    final fun component5(): kotlin/String // neton.saga/SerialSagaRecoveryCommand.component5|component5(){}[0]
+    final fun copy(kotlin/String = ..., kotlin/Int = ..., neton.saga/SagaInvocationRef = ..., neton.saga/SagaStepResult = ..., kotlin/String = ...): neton.saga/SerialSagaRecoveryCommand // neton.saga/SerialSagaRecoveryCommand.copy|copy(kotlin.String;kotlin.Int;neton.saga.SagaInvocationRef;neton.saga.SagaStepResult;kotlin.String){}[0]
+    final fun equals(kotlin/Any?): kotlin/Boolean // neton.saga/SerialSagaRecoveryCommand.equals|equals(kotlin.Any?){}[0]
+    final fun hashCode(): kotlin/Int // neton.saga/SerialSagaRecoveryCommand.hashCode|hashCode(){}[0]
+    final fun toString(): kotlin/String // neton.saga/SerialSagaRecoveryCommand.toString|toString(){}[0]
+
+    final object $serializer : kotlinx.serialization.internal/GeneratedSerializer<neton.saga/SerialSagaRecoveryCommand> { // neton.saga/SerialSagaRecoveryCommand.$serializer|null[0]
+        final val descriptor // neton.saga/SerialSagaRecoveryCommand.$serializer.descriptor|{}descriptor[0]
+            final fun <get-descriptor>(): kotlinx.serialization.descriptors/SerialDescriptor // neton.saga/SerialSagaRecoveryCommand.$serializer.descriptor.<get-descriptor>|<get-descriptor>(){}[0]
+
+        final fun childSerializers(): kotlin/Array<kotlinx.serialization/KSerializer<*>> // neton.saga/SerialSagaRecoveryCommand.$serializer.childSerializers|childSerializers(){}[0]
+        final fun deserialize(kotlinx.serialization.encoding/Decoder): neton.saga/SerialSagaRecoveryCommand // neton.saga/SerialSagaRecoveryCommand.$serializer.deserialize|deserialize(kotlinx.serialization.encoding.Decoder){}[0]
+        final fun serialize(kotlinx.serialization.encoding/Encoder, neton.saga/SerialSagaRecoveryCommand) // neton.saga/SerialSagaRecoveryCommand.$serializer.serialize|serialize(kotlinx.serialization.encoding.Encoder;neton.saga.SerialSagaRecoveryCommand){}[0]
+    }
+
+    final object Companion { // neton.saga/SerialSagaRecoveryCommand.Companion|null[0]
+        final fun serializer(): kotlinx.serialization/KSerializer<neton.saga/SerialSagaRecoveryCommand> // neton.saga/SerialSagaRecoveryCommand.Companion.serializer|serializer(){}[0]
+    }
+}
+
+final class neton.saga/SerialSagaReservation { // neton.saga/SerialSagaReservation|null[0]
+    constructor <init>(neton.saga/SerialSagaMigrationPlan, kotlin/Boolean) // neton.saga/SerialSagaReservation.<init>|<init>(neton.saga.SerialSagaMigrationPlan;kotlin.Boolean){}[0]
+    constructor <init>(neton.saga/SerialSagaMigrationPlan, kotlin/Boolean, kotlin/Boolean = ..., kotlin/Boolean = ...) // neton.saga/SerialSagaReservation.<init>|<init>(neton.saga.SerialSagaMigrationPlan;kotlin.Boolean;kotlin.Boolean;kotlin.Boolean){}[0]
+    constructor <init>(neton.saga/SerialSagaMigrationPlan, kotlin/Boolean, kotlin/Boolean) // neton.saga/SerialSagaReservation.<init>|<init>(neton.saga.SerialSagaMigrationPlan;kotlin.Boolean;kotlin.Boolean){}[0]
+
+    final val cancelBindings // neton.saga/SerialSagaReservation.cancelBindings|{}cancelBindings[0]
+        final fun <get-cancelBindings>(): kotlin/Boolean // neton.saga/SerialSagaReservation.cancelBindings.<get-cancelBindings>|<get-cancelBindings>(){}[0]
+    final val plan // neton.saga/SerialSagaReservation.plan|{}plan[0]
+        final fun <get-plan>(): neton.saga/SerialSagaMigrationPlan // neton.saga/SerialSagaReservation.plan.<get-plan>|<get-plan>(){}[0]
+    final val retentionEnabled // neton.saga/SerialSagaReservation.retentionEnabled|{}retentionEnabled[0]
+        final fun <get-retentionEnabled>(): kotlin/Boolean // neton.saga/SerialSagaReservation.retentionEnabled.<get-retentionEnabled>|<get-retentionEnabled>(){}[0]
+    final val typedCommands // neton.saga/SerialSagaReservation.typedCommands|{}typedCommands[0]
+        final fun <get-typedCommands>(): kotlin/Boolean // neton.saga/SerialSagaReservation.typedCommands.<get-typedCommands>|<get-typedCommands>(){}[0]
+
+    final fun component1(): neton.saga/SerialSagaMigrationPlan // neton.saga/SerialSagaReservation.component1|component1(){}[0]
+    final fun component2(): kotlin/Boolean // neton.saga/SerialSagaReservation.component2|component2(){}[0]
+    final fun component3(): kotlin/Boolean // neton.saga/SerialSagaReservation.component3|component3(){}[0]
+    final fun component4(): kotlin/Boolean // neton.saga/SerialSagaReservation.component4|component4(){}[0]
+    final fun copy(neton.saga/SerialSagaMigrationPlan = ..., kotlin/Boolean = ..., kotlin/Boolean = ..., kotlin/Boolean = ...): neton.saga/SerialSagaReservation // neton.saga/SerialSagaReservation.copy|copy(neton.saga.SerialSagaMigrationPlan;kotlin.Boolean;kotlin.Boolean;kotlin.Boolean){}[0]
+    final fun equals(kotlin/Any?): kotlin/Boolean // neton.saga/SerialSagaReservation.equals|equals(kotlin.Any?){}[0]
+    final fun hashCode(): kotlin/Int // neton.saga/SerialSagaReservation.hashCode|hashCode(){}[0]
+    final fun toString(): kotlin/String // neton.saga/SerialSagaReservation.toString|toString(){}[0]
+
+    final object $serializer : kotlinx.serialization.internal/GeneratedSerializer<neton.saga/SerialSagaReservation> { // neton.saga/SerialSagaReservation.$serializer|null[0]
+        final val descriptor // neton.saga/SerialSagaReservation.$serializer.descriptor|{}descriptor[0]
+            final fun <get-descriptor>(): kotlinx.serialization.descriptors/SerialDescriptor // neton.saga/SerialSagaReservation.$serializer.descriptor.<get-descriptor>|<get-descriptor>(){}[0]
+
+        final fun childSerializers(): kotlin/Array<kotlinx.serialization/KSerializer<*>> // neton.saga/SerialSagaReservation.$serializer.childSerializers|childSerializers(){}[0]
+        final fun deserialize(kotlinx.serialization.encoding/Decoder): neton.saga/SerialSagaReservation // neton.saga/SerialSagaReservation.$serializer.deserialize|deserialize(kotlinx.serialization.encoding.Decoder){}[0]
+        final fun serialize(kotlinx.serialization.encoding/Encoder, neton.saga/SerialSagaReservation) // neton.saga/SerialSagaReservation.$serializer.serialize|serialize(kotlinx.serialization.encoding.Encoder;neton.saga.SerialSagaReservation){}[0]
+    }
+
+    final object Companion { // neton.saga/SerialSagaReservation.Companion|null[0]
+        final fun serializer(): kotlinx.serialization/KSerializer<neton.saga/SerialSagaReservation> // neton.saga/SerialSagaReservation.Companion.serializer|serializer(){}[0]
+    }
+}
+
+final class neton.saga/SerialSagaRetirement { // neton.saga/SerialSagaRetirement|null[0]
+    constructor <init>(neton.saga/SerialSagaMigrationPlan, kotlin/String, kotlin/String, kotlin/String) // neton.saga/SerialSagaRetirement.<init>|<init>(neton.saga.SerialSagaMigrationPlan;kotlin.String;kotlin.String;kotlin.String){}[0]
+
+    final val digest // neton.saga/SerialSagaRetirement.digest|{}digest[0]
+        final fun <get-digest>(): kotlin/String // neton.saga/SerialSagaRetirement.digest.<get-digest>|<get-digest>(){}[0]
+    final val plan // neton.saga/SerialSagaRetirement.plan|{}plan[0]
+        final fun <get-plan>(): neton.saga/SerialSagaMigrationPlan // neton.saga/SerialSagaRetirement.plan.<get-plan>|<get-plan>(){}[0]
+    final val receiptId // neton.saga/SerialSagaRetirement.receiptId|{}receiptId[0]
+        final fun <get-receiptId>(): kotlin/String // neton.saga/SerialSagaRetirement.receiptId.<get-receiptId>|<get-receiptId>(){}[0]
+    final val snapshot // neton.saga/SerialSagaRetirement.snapshot|{}snapshot[0]
+        final fun <get-snapshot>(): kotlin/String // neton.saga/SerialSagaRetirement.snapshot.<get-snapshot>|<get-snapshot>(){}[0]
+
+    final fun component1(): neton.saga/SerialSagaMigrationPlan // neton.saga/SerialSagaRetirement.component1|component1(){}[0]
+    final fun component2(): kotlin/String // neton.saga/SerialSagaRetirement.component2|component2(){}[0]
+    final fun component3(): kotlin/String // neton.saga/SerialSagaRetirement.component3|component3(){}[0]
+    final fun component4(): kotlin/String // neton.saga/SerialSagaRetirement.component4|component4(){}[0]
+    final fun copy(neton.saga/SerialSagaMigrationPlan = ..., kotlin/String = ..., kotlin/String = ..., kotlin/String = ...): neton.saga/SerialSagaRetirement // neton.saga/SerialSagaRetirement.copy|copy(neton.saga.SerialSagaMigrationPlan;kotlin.String;kotlin.String;kotlin.String){}[0]
+    final fun equals(kotlin/Any?): kotlin/Boolean // neton.saga/SerialSagaRetirement.equals|equals(kotlin.Any?){}[0]
+    final fun hashCode(): kotlin/Int // neton.saga/SerialSagaRetirement.hashCode|hashCode(){}[0]
+    final fun toString(): kotlin/String // neton.saga/SerialSagaRetirement.toString|toString(){}[0]
+
+    final object $serializer : kotlinx.serialization.internal/GeneratedSerializer<neton.saga/SerialSagaRetirement> { // neton.saga/SerialSagaRetirement.$serializer|null[0]
+        final val descriptor // neton.saga/SerialSagaRetirement.$serializer.descriptor|{}descriptor[0]
+            final fun <get-descriptor>(): kotlinx.serialization.descriptors/SerialDescriptor // neton.saga/SerialSagaRetirement.$serializer.descriptor.<get-descriptor>|<get-descriptor>(){}[0]
+
+        final fun childSerializers(): kotlin/Array<kotlinx.serialization/KSerializer<*>> // neton.saga/SerialSagaRetirement.$serializer.childSerializers|childSerializers(){}[0]
+        final fun deserialize(kotlinx.serialization.encoding/Decoder): neton.saga/SerialSagaRetirement // neton.saga/SerialSagaRetirement.$serializer.deserialize|deserialize(kotlinx.serialization.encoding.Decoder){}[0]
+        final fun serialize(kotlinx.serialization.encoding/Encoder, neton.saga/SerialSagaRetirement) // neton.saga/SerialSagaRetirement.$serializer.serialize|serialize(kotlinx.serialization.encoding.Encoder;neton.saga.SerialSagaRetirement){}[0]
+    }
+
+    final object Companion { // neton.saga/SerialSagaRetirement.Companion|null[0]
+        final fun serializer(): kotlinx.serialization/KSerializer<neton.saga/SerialSagaRetirement> // neton.saga/SerialSagaRetirement.Companion.serializer|serializer(){}[0]
+    }
+}
+
+final class neton.saga/SerialSagaRetirementProof { // neton.saga/SerialSagaRetirementProof|null[0]
+    constructor <init>(neton.saga/SerialSagaMigrationPlan, kotlin/String, kotlin/String) // neton.saga/SerialSagaRetirementProof.<init>|<init>(neton.saga.SerialSagaMigrationPlan;kotlin.String;kotlin.String){}[0]
+
+    final val digest // neton.saga/SerialSagaRetirementProof.digest|{}digest[0]
+        final fun <get-digest>(): kotlin/String // neton.saga/SerialSagaRetirementProof.digest.<get-digest>|<get-digest>(){}[0]
+    final val plan // neton.saga/SerialSagaRetirementProof.plan|{}plan[0]
+        final fun <get-plan>(): neton.saga/SerialSagaMigrationPlan // neton.saga/SerialSagaRetirementProof.plan.<get-plan>|<get-plan>(){}[0]
+    final val receiptId // neton.saga/SerialSagaRetirementProof.receiptId|{}receiptId[0]
+        final fun <get-receiptId>(): kotlin/String // neton.saga/SerialSagaRetirementProof.receiptId.<get-receiptId>|<get-receiptId>(){}[0]
+
+    final fun component1(): neton.saga/SerialSagaMigrationPlan // neton.saga/SerialSagaRetirementProof.component1|component1(){}[0]
+    final fun component2(): kotlin/String // neton.saga/SerialSagaRetirementProof.component2|component2(){}[0]
+    final fun component3(): kotlin/String // neton.saga/SerialSagaRetirementProof.component3|component3(){}[0]
+    final fun copy(neton.saga/SerialSagaMigrationPlan = ..., kotlin/String = ..., kotlin/String = ...): neton.saga/SerialSagaRetirementProof // neton.saga/SerialSagaRetirementProof.copy|copy(neton.saga.SerialSagaMigrationPlan;kotlin.String;kotlin.String){}[0]
+    final fun equals(kotlin/Any?): kotlin/Boolean // neton.saga/SerialSagaRetirementProof.equals|equals(kotlin.Any?){}[0]
+    final fun hashCode(): kotlin/Int // neton.saga/SerialSagaRetirementProof.hashCode|hashCode(){}[0]
+    final fun toString(): kotlin/String // neton.saga/SerialSagaRetirementProof.toString|toString(){}[0]
+
+    final object $serializer : kotlinx.serialization.internal/GeneratedSerializer<neton.saga/SerialSagaRetirementProof> { // neton.saga/SerialSagaRetirementProof.$serializer|null[0]
+        final val descriptor // neton.saga/SerialSagaRetirementProof.$serializer.descriptor|{}descriptor[0]
+            final fun <get-descriptor>(): kotlinx.serialization.descriptors/SerialDescriptor // neton.saga/SerialSagaRetirementProof.$serializer.descriptor.<get-descriptor>|<get-descriptor>(){}[0]
+
+        final fun childSerializers(): kotlin/Array<kotlinx.serialization/KSerializer<*>> // neton.saga/SerialSagaRetirementProof.$serializer.childSerializers|childSerializers(){}[0]
+        final fun deserialize(kotlinx.serialization.encoding/Decoder): neton.saga/SerialSagaRetirementProof // neton.saga/SerialSagaRetirementProof.$serializer.deserialize|deserialize(kotlinx.serialization.encoding.Decoder){}[0]
+        final fun serialize(kotlinx.serialization.encoding/Encoder, neton.saga/SerialSagaRetirementProof) // neton.saga/SerialSagaRetirementProof.$serializer.serialize|serialize(kotlinx.serialization.encoding.Encoder;neton.saga.SerialSagaRetirementProof){}[0]
+    }
+
+    final object Companion { // neton.saga/SerialSagaRetirementProof.Companion|null[0]
+        final fun serializer(): kotlinx.serialization/KSerializer<neton.saga/SerialSagaRetirementProof> // neton.saga/SerialSagaRetirementProof.Companion.serializer|serializer(){}[0]
+    }
+}
+
+final class neton.saga/SerialSagaRuntime { // neton.saga/SerialSagaRuntime|null[0]
+    constructor <init>(neton.database.api/DbContext, neton.saga/SagaStartScope, kotlin.collections/List<neton.saga/SerialSagaDefinition>) // neton.saga/SerialSagaRuntime.<init>|<init>(neton.database.api.DbContext;neton.saga.SagaStartScope;kotlin.collections.List<neton.saga.SerialSagaDefinition>){}[0]
+    constructor <init>(neton.database.api/DbContext, neton.saga/SagaStartScope, kotlin.collections/List<neton.saga/SerialSagaDefinition>, kotlin/Long) // neton.saga/SerialSagaRuntime.<init>|<init>(neton.database.api.DbContext;neton.saga.SagaStartScope;kotlin.collections.List<neton.saga.SerialSagaDefinition>;kotlin.Long){}[0]
+    constructor <init>(neton.database.api/DbContext, neton.saga/SagaStartScope, kotlin.collections/List<neton.saga/SerialSagaDefinition>, kotlin/Long, neton.saga/SerialSagaCapacity?) // neton.saga/SerialSagaRuntime.<init>|<init>(neton.database.api.DbContext;neton.saga.SagaStartScope;kotlin.collections.List<neton.saga.SerialSagaDefinition>;kotlin.Long;neton.saga.SerialSagaCapacity?){}[0]
+    constructor <init>(neton.database.api/DbContext, neton.saga/SagaStartScope, kotlin.collections/List<neton.saga/SerialSagaDefinition>, kotlin/Long, neton.saga/SerialSagaCapacity?, kotlin.collections/List<kotlin/String>) // neton.saga/SerialSagaRuntime.<init>|<init>(neton.database.api.DbContext;neton.saga.SagaStartScope;kotlin.collections.List<neton.saga.SerialSagaDefinition>;kotlin.Long;neton.saga.SerialSagaCapacity?;kotlin.collections.List<kotlin.String>){}[0]
+    constructor <init>(neton.database.api/DbContext, neton.saga/SagaStartScope, kotlin.collections/List<neton.saga/SerialSagaDefinition>, neton.saga/SerialSagaCapacity) // neton.saga/SerialSagaRuntime.<init>|<init>(neton.database.api.DbContext;neton.saga.SagaStartScope;kotlin.collections.List<neton.saga.SerialSagaDefinition>;neton.saga.SerialSagaCapacity){}[0]
+
+    final fun archiveStore(kotlin/Long): neton.saga/SerialSagaArchive // neton.saga/SerialSagaRuntime.archiveStore|archiveStore(kotlin.Long){}[0]
+    final suspend fun awaitStartTerminal(kotlin/String, kotlin/String, kotlin/Long, kotlin.coroutines/SuspendFunction0<kotlin/Boolean>): neton.saga/SerialSagaAuthorityStatus // neton.saga/SerialSagaRuntime.awaitStartTerminal|awaitStartTerminal(kotlin.String;kotlin.String;kotlin.Long;kotlin.coroutines.SuspendFunction0<kotlin.Boolean>){}[0]
+    final suspend fun awaitTerminal(kotlin/String, kotlin/Long, kotlin.coroutines/SuspendFunction0<kotlin/Boolean>): neton.saga/SerialSagaAuthorityStatus // neton.saga/SerialSagaRuntime.awaitTerminal|awaitTerminal(kotlin.String;kotlin.Long;kotlin.coroutines.SuspendFunction0<kotlin.Boolean>){}[0]
+    final suspend fun cancel(kotlin/String, neton.saga/SagaCancelCommand, kotlin/String, kotlin.coroutines/SuspendFunction0<kotlin/Boolean>): neton.durable/CommandReceipt // neton.saga/SerialSagaRuntime.cancel|cancel(kotlin.String;neton.saga.SagaCancelCommand;kotlin.String;kotlin.coroutines.SuspendFunction0<kotlin.Boolean>){}[0]
+    final suspend fun enqueueStart(kotlin/String, kotlin/String, kotlin/Int, kotlinx.serialization.json/JsonElement): neton.saga/EnlistedSaga // neton.saga/SerialSagaRuntime.enqueueStart|enqueueStart(kotlin.String;kotlin.String;kotlin.Int;kotlinx.serialization.json.JsonElement){}[0]
+    final suspend fun findCancel(kotlin/String, neton.saga/SagaCancelCommand, kotlin/String, kotlin.coroutines/SuspendFunction0<kotlin/Boolean>): neton.durable/CommandReceipt? // neton.saga/SerialSagaRuntime.findCancel|findCancel(kotlin.String;neton.saga.SagaCancelCommand;kotlin.String;kotlin.coroutines.SuspendFunction0<kotlin.Boolean>){}[0]
+    final suspend fun findEvidenceRecovery(kotlin/String, neton.saga/SerialSagaRecoveryCommand, kotlin/String, kotlin.coroutines/SuspendFunction0<kotlin/Boolean>): neton.durable/CommandReceipt? // neton.saga/SerialSagaRuntime.findEvidenceRecovery|findEvidenceRecovery(kotlin.String;neton.saga.SerialSagaRecoveryCommand;kotlin.String;kotlin.coroutines.SuspendFunction0<kotlin.Boolean>){}[0]
+    final suspend fun findManagementAudit(neton.saga/SerialSagaCommandKey, kotlin/String, kotlin.coroutines/SuspendFunction0<kotlin/Boolean>): neton.durable/AuthorityLookup<neton.saga/SerialSagaManagementAudit> // neton.saga/SerialSagaRuntime.findManagementAudit|findManagementAudit(neton.saga.SerialSagaCommandKey;kotlin.String;kotlin.coroutines.SuspendFunction0<kotlin.Boolean>){}[0]
+    final suspend fun findStart(kotlin/String, kotlin/String): neton.saga/SagaStartReceipt? // neton.saga/SerialSagaRuntime.findStart|findStart(kotlin.String;kotlin.String){}[0]
+    final suspend fun findStart(kotlin/String, kotlin/String, kotlin.coroutines/SuspendFunction0<kotlin/Boolean>): neton.saga/SerialSagaAuthorityStatus // neton.saga/SerialSagaRuntime.findStart|findStart(kotlin.String;kotlin.String;kotlin.coroutines.SuspendFunction0<kotlin.Boolean>){}[0]
+    final suspend fun history(kotlin/String): kotlin.collections/List<neton.saga/SerialSagaInvocation>? // neton.saga/SerialSagaRuntime.history|history(kotlin.String){}[0]
+    final suspend fun managementAudit(kotlin/String, kotlin/String, kotlin.coroutines/SuspendFunction0<kotlin/Boolean>): neton.durable/AuthorityLookup<neton.saga/SerialSagaManagementAudit> // neton.saga/SerialSagaRuntime.managementAudit|managementAudit(kotlin.String;kotlin.String;kotlin.coroutines.SuspendFunction0<kotlin.Boolean>){}[0]
+    final suspend fun recordResult(neton.saga/SagaInvocationRef, neton.saga/SagaStepResult): neton.saga/SagaResultDisposition // neton.saga/SerialSagaRuntime.recordResult|recordResult(neton.saga.SagaInvocationRef;neton.saga.SagaStepResult){}[0]
+    final suspend fun recordResult(neton.saga/SagaInvocationRef, neton.saga/SagaStepResult, kotlin/Long): neton.saga/SagaResultDisposition // neton.saga/SerialSagaRuntime.recordResult|recordResult(neton.saga.SagaInvocationRef;neton.saga.SagaStepResult;kotlin.Long){}[0]
+    final suspend fun recoverWithEvidence(kotlin/String, neton.saga/SerialSagaRecoveryCommand, kotlin/String, kotlin.coroutines/SuspendFunction0<kotlin/Boolean>): neton.durable/CommandReceipt // neton.saga/SerialSagaRuntime.recoverWithEvidence|recoverWithEvidence(kotlin.String;neton.saga.SerialSagaRecoveryCommand;kotlin.String;kotlin.coroutines.SuspendFunction0<kotlin.Boolean>){}[0]
+    final suspend fun runOne(neton.saga/SagaStepTransport): neton.saga/SagaWorkerOutcome // neton.saga/SerialSagaRuntime.runOne|runOne(neton.saga.SagaStepTransport){}[0]
+    final suspend fun runOne(neton.saga/SagaStepTransport, kotlin/Function1<neton.saga/SagaDiscardedReplyReason, kotlin/Unit>): neton.saga/SagaWorkerOutcome // neton.saga/SerialSagaRuntime.runOne|runOne(neton.saga.SagaStepTransport;kotlin.Function1<neton.saga.SagaDiscardedReplyReason,kotlin.Unit>){}[0]
+    final suspend fun runWorker(neton.saga/SagaStepTransport, kotlin/Long = ..., kotlin/Function0<kotlin/Unit> = ...) // neton.saga/SerialSagaRuntime.runWorker|runWorker(neton.saga.SagaStepTransport;kotlin.Long;kotlin.Function0<kotlin.Unit>){}[0]
+    final suspend fun runWorker(neton.saga/SagaStepTransport, kotlin/Long = ..., kotlin/Function0<kotlin/Unit>, kotlin/Function0<kotlin/Unit>) // neton.saga/SerialSagaRuntime.runWorker|runWorker(neton.saga.SagaStepTransport;kotlin.Long;kotlin.Function0<kotlin.Unit>;kotlin.Function0<kotlin.Unit>){}[0]
+    final suspend fun runWorker(neton.saga/SagaStepTransport, kotlin/Long = ..., kotlin/Function0<kotlin/Unit>, kotlin/Function0<kotlin/Unit>, kotlin/Function1<neton.saga/SagaDiscardedReplyReason, kotlin/Unit>) // neton.saga/SerialSagaRuntime.runWorker|runWorker(neton.saga.SagaStepTransport;kotlin.Long;kotlin.Function0<kotlin.Unit>;kotlin.Function0<kotlin.Unit>;kotlin.Function1<neton.saga.SagaDiscardedReplyReason,kotlin.Unit>){}[0]
+    final suspend fun start(kotlin/String, kotlin/String, kotlin/Int, kotlinx.serialization.json/JsonElement): neton.saga/SagaStartReceipt // neton.saga/SerialSagaRuntime.start|start(kotlin.String;kotlin.String;kotlin.Int;kotlinx.serialization.json.JsonElement){}[0]
+    final suspend fun status(kotlin/String): neton.saga/SerialSagaStatus? // neton.saga/SerialSagaRuntime.status|status(kotlin.String){}[0]
+}
+
+final class neton.saga/SerialSagaStatus { // neton.saga/SerialSagaStatus|null[0]
+    constructor <init>(kotlin/String, kotlin/String, kotlin/Int, kotlin/Int, neton.saga/SerialSagaState, neton.saga/SagaStepIntent?, kotlin/String?, kotlin/String?) // neton.saga/SerialSagaStatus.<init>|<init>(kotlin.String;kotlin.String;kotlin.Int;kotlin.Int;neton.saga.SerialSagaState;neton.saga.SagaStepIntent?;kotlin.String?;kotlin.String?){}[0]
+
+    final val attentionReason // neton.saga/SerialSagaStatus.attentionReason|{}attentionReason[0]
+        final fun <get-attentionReason>(): kotlin/String? // neton.saga/SerialSagaStatus.attentionReason.<get-attentionReason>|<get-attentionReason>(){}[0]
+    final val current // neton.saga/SerialSagaStatus.current|{}current[0]
+        final fun <get-current>(): neton.saga/SagaStepIntent? // neton.saga/SerialSagaStatus.current.<get-current>|<get-current>(){}[0]
+    final val flow // neton.saga/SerialSagaStatus.flow|{}flow[0]
+        final fun <get-flow>(): kotlin/String // neton.saga/SerialSagaStatus.flow.<get-flow>|<get-flow>(){}[0]
+    final val flowVersion // neton.saga/SerialSagaStatus.flowVersion|{}flowVersion[0]
+        final fun <get-flowVersion>(): kotlin/Int // neton.saga/SerialSagaStatus.flowVersion.<get-flowVersion>|<get-flowVersion>(){}[0]
+    final val revision // neton.saga/SerialSagaStatus.revision|{}revision[0]
+        final fun <get-revision>(): kotlin/Int // neton.saga/SerialSagaStatus.revision.<get-revision>|<get-revision>(){}[0]
+    final val sagaId // neton.saga/SerialSagaStatus.sagaId|{}sagaId[0]
+        final fun <get-sagaId>(): kotlin/String // neton.saga/SerialSagaStatus.sagaId.<get-sagaId>|<get-sagaId>(){}[0]
+    final val state // neton.saga/SerialSagaStatus.state|{}state[0]
+        final fun <get-state>(): neton.saga/SerialSagaState // neton.saga/SerialSagaStatus.state.<get-state>|<get-state>(){}[0]
+    final val stopReason // neton.saga/SerialSagaStatus.stopReason|{}stopReason[0]
+        final fun <get-stopReason>(): kotlin/String? // neton.saga/SerialSagaStatus.stopReason.<get-stopReason>|<get-stopReason>(){}[0]
+
+    final fun component1(): kotlin/String // neton.saga/SerialSagaStatus.component1|component1(){}[0]
+    final fun component2(): kotlin/String // neton.saga/SerialSagaStatus.component2|component2(){}[0]
+    final fun component3(): kotlin/Int // neton.saga/SerialSagaStatus.component3|component3(){}[0]
+    final fun component4(): kotlin/Int // neton.saga/SerialSagaStatus.component4|component4(){}[0]
+    final fun component5(): neton.saga/SerialSagaState // neton.saga/SerialSagaStatus.component5|component5(){}[0]
+    final fun component6(): neton.saga/SagaStepIntent? // neton.saga/SerialSagaStatus.component6|component6(){}[0]
+    final fun component7(): kotlin/String? // neton.saga/SerialSagaStatus.component7|component7(){}[0]
+    final fun component8(): kotlin/String? // neton.saga/SerialSagaStatus.component8|component8(){}[0]
+    final fun copy(kotlin/String = ..., kotlin/String = ..., kotlin/Int = ..., kotlin/Int = ..., neton.saga/SerialSagaState = ..., neton.saga/SagaStepIntent? = ..., kotlin/String? = ..., kotlin/String? = ...): neton.saga/SerialSagaStatus // neton.saga/SerialSagaStatus.copy|copy(kotlin.String;kotlin.String;kotlin.Int;kotlin.Int;neton.saga.SerialSagaState;neton.saga.SagaStepIntent?;kotlin.String?;kotlin.String?){}[0]
+    final fun equals(kotlin/Any?): kotlin/Boolean // neton.saga/SerialSagaStatus.equals|equals(kotlin.Any?){}[0]
+    final fun hashCode(): kotlin/Int // neton.saga/SerialSagaStatus.hashCode|hashCode(){}[0]
+    final fun toString(): kotlin/String // neton.saga/SerialSagaStatus.toString|toString(){}[0]
+}
+
+final class neton.saga/SerialSagaStep { // neton.saga/SerialSagaStep|null[0]
+    constructor <init>(kotlin/String, neton.saga/SerialSagaAction, neton.saga/SerialSagaAction?) // neton.saga/SerialSagaStep.<init>|<init>(kotlin.String;neton.saga.SerialSagaAction;neton.saga.SerialSagaAction?){}[0]
+
+    final val compensation // neton.saga/SerialSagaStep.compensation|{}compensation[0]
+        final fun <get-compensation>(): neton.saga/SerialSagaAction? // neton.saga/SerialSagaStep.compensation.<get-compensation>|<get-compensation>(){}[0]
+    final val forward // neton.saga/SerialSagaStep.forward|{}forward[0]
+        final fun <get-forward>(): neton.saga/SerialSagaAction // neton.saga/SerialSagaStep.forward.<get-forward>|<get-forward>(){}[0]
+    final val id // neton.saga/SerialSagaStep.id|{}id[0]
+        final fun <get-id>(): kotlin/String // neton.saga/SerialSagaStep.id.<get-id>|<get-id>(){}[0]
+}
+
+final class neton.saga/SerialSagaWorkerPermit { // neton.saga/SerialSagaWorkerPermit|null[0]
+    final val attempt // neton.saga/SerialSagaWorkerPermit.attempt|{}attempt[0]
+        final fun <get-attempt>(): kotlin/Int // neton.saga/SerialSagaWorkerPermit.attempt.<get-attempt>|<get-attempt>(){}[0]
+    final val invocationId // neton.saga/SerialSagaWorkerPermit.invocationId|{}invocationId[0]
+        final fun <get-invocationId>(): kotlin/String // neton.saga/SerialSagaWorkerPermit.invocationId.<get-invocationId>|<get-invocationId>(){}[0]
+    final val leaseUntilMillis // neton.saga/SerialSagaWorkerPermit.leaseUntilMillis|{}leaseUntilMillis[0]
+        final fun <get-leaseUntilMillis>(): kotlin/Long // neton.saga/SerialSagaWorkerPermit.leaseUntilMillis.<get-leaseUntilMillis>|<get-leaseUntilMillis>(){}[0]
+}
+
+final class neton.saga/SerialSagaWriterFenced : kotlin/IllegalStateException { // neton.saga/SerialSagaWriterFenced|null[0]
+    constructor <init>() // neton.saga/SerialSagaWriterFenced.<init>|<init>(){}[0]
+}
+
+final fun (neton.saga/SerialSagaRetirement).neton.saga/authorityProof(): neton.saga/SerialSagaRetirementProof // neton.saga/authorityProof|authorityProof@neton.saga.SerialSagaRetirement(){}[0]
+final suspend fun (neton.database.api/DbContext).neton.saga/verifySerialSagaStartup(neton.saga/SerialSagaCapacity? = ...) // neton.saga/verifySerialSagaStartup|verifySerialSagaStartup@neton.database.api.DbContext(neton.saga.SerialSagaCapacity?){}[0]
+final suspend fun <#A: kotlin/Any?> (neton.database.api/DbContext).neton.saga/transaction(neton.saga/SerialSagaRuntime, kotlin.coroutines/SuspendFunction1<neton.database.api/DbContext, #A>): #A // neton.saga/transaction|transaction@neton.database.api.DbContext(neton.saga.SerialSagaRuntime;kotlin.coroutines.SuspendFunction1<neton.database.api.DbContext,0:0>){0§<kotlin.Any?>}[0]
+final suspend fun neton.saga/currentSagaDeliveryTrace(): neton.saga/SagaDeliveryTrace? // neton.saga/currentSagaDeliveryTrace|currentSagaDeliveryTrace(){}[0]

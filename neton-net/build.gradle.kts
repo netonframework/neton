@@ -13,7 +13,7 @@ kotlin {
     sourceSets {
         commonMain.dependencies {
             api(project(":neton-core"))
-            api("com.netonstream:io:0.4.1")
+            api("com.netonstream:io:0.5.0")
             implementation(libs.kotlinx.coroutines.core)
         }
         commonTest.dependencies {

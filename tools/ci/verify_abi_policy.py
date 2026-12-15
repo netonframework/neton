@@ -8,7 +8,7 @@ MODULES = {
     "neton", "neton-cache", "neton-core", "neton-database", "neton-http",
     "neton-jobs", "neton-ksp", "neton-logging", "neton-net",
     "neton-redis", "neton-routing", "neton-security", "neton-storage", "neton-validation",
-    "neton-websocket",
+    "neton-websocket", "neton-durable", "neton-saga", "neton-doc",
 }
 NATIVE_TARGETS = {"linuxArm64", "linuxX64", "macosArm64", "mingwX64"}
 

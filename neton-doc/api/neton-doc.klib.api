@@ -1,0 +1,99 @@
+// Klib ABI Dump
+// Targets: [linuxArm64, linuxX64, macosArm64, mingwX64]
+// Rendering settings:
+// - Signature version: 2
+// - Show manifest properties: true
+// - Show declarations: true
+
+// Library unique name: <com.netonstream:neton-doc>
+open annotation class neton.doc.annotations/ApiField : kotlin/Annotation { // neton.doc.annotations/ApiField|null[0]
+    constructor <init>(kotlin/String, kotlin/String = ...) // neton.doc.annotations/ApiField.<init>|<init>(kotlin.String;kotlin.String){}[0]
+
+    final val example // neton.doc.annotations/ApiField.example|{}example[0]
+        final fun <get-example>(): kotlin/String // neton.doc.annotations/ApiField.example.<get-example>|<get-example>(){}[0]
+    final val value // neton.doc.annotations/ApiField.value|{}value[0]
+        final fun <get-value>(): kotlin/String // neton.doc.annotations/ApiField.value.<get-value>|<get-value>(){}[0]
+}
+
+open annotation class neton.doc.annotations/ApiHidden : kotlin/Annotation { // neton.doc.annotations/ApiHidden|null[0]
+    constructor <init>(kotlin/String = ...) // neton.doc.annotations/ApiHidden.<init>|<init>(kotlin.String){}[0]
+
+    final val reason // neton.doc.annotations/ApiHidden.reason|{}reason[0]
+        final fun <get-reason>(): kotlin/String // neton.doc.annotations/ApiHidden.reason.<get-reason>|<get-reason>(){}[0]
+}
+
+open annotation class neton.doc.annotations/ApiModel : kotlin/Annotation { // neton.doc.annotations/ApiModel|null[0]
+    constructor <init>(kotlin/String) // neton.doc.annotations/ApiModel.<init>|<init>(kotlin.String){}[0]
+
+    final val value // neton.doc.annotations/ApiModel.value|{}value[0]
+        final fun <get-value>(): kotlin/String // neton.doc.annotations/ApiModel.value.<get-value>|<get-value>(){}[0]
+}
+
+open annotation class neton.doc.annotations/ApiOperation : kotlin/Annotation { // neton.doc.annotations/ApiOperation|null[0]
+    constructor <init>(kotlin/String = ..., kotlin/String = ..., kotlin/String = ..., kotlin/Array<kotlin/String> = ...) // neton.doc.annotations/ApiOperation.<init>|<init>(kotlin.String;kotlin.String;kotlin.String;kotlin.Array<kotlin.String>){}[0]
+
+    final val description // neton.doc.annotations/ApiOperation.description|{}description[0]
+        final fun <get-description>(): kotlin/String // neton.doc.annotations/ApiOperation.description.<get-description>|<get-description>(){}[0]
+    final val id // neton.doc.annotations/ApiOperation.id|{}id[0]
+        final fun <get-id>(): kotlin/String // neton.doc.annotations/ApiOperation.id.<get-id>|<get-id>(){}[0]
+    final val summary // neton.doc.annotations/ApiOperation.summary|{}summary[0]
+        final fun <get-summary>(): kotlin/String // neton.doc.annotations/ApiOperation.summary.<get-summary>|<get-summary>(){}[0]
+    final val tags // neton.doc.annotations/ApiOperation.tags|{}tags[0]
+        final fun <get-tags>(): kotlin/Array<kotlin/String> // neton.doc.annotations/ApiOperation.tags.<get-tags>|<get-tags>(){}[0]
+}
+
+open annotation class neton.doc.annotations/ApiResponse : kotlin/Annotation { // neton.doc.annotations/ApiResponse|null[0]
+    constructor <init>(kotlin/Int, kotlin/String, kotlin.reflect/KClass<*> = ...) // neton.doc.annotations/ApiResponse.<init>|<init>(kotlin.Int;kotlin.String;kotlin.reflect.KClass<*>){}[0]
+
+    final val body // neton.doc.annotations/ApiResponse.body|{}body[0]
+        final fun <get-body>(): kotlin.reflect/KClass<*> // neton.doc.annotations/ApiResponse.body.<get-body>|<get-body>(){}[0]
+    final val description // neton.doc.annotations/ApiResponse.description|{}description[0]
+        final fun <get-description>(): kotlin/String // neton.doc.annotations/ApiResponse.description.<get-description>|<get-description>(){}[0]
+    final val status // neton.doc.annotations/ApiResponse.status|{}status[0]
+        final fun <get-status>(): kotlin/Int // neton.doc.annotations/ApiResponse.status.<get-status>|<get-status>(){}[0]
+}
+
+open annotation class neton.doc.annotations/ApiTag : kotlin/Annotation { // neton.doc.annotations/ApiTag|null[0]
+    constructor <init>(kotlin/String, kotlin/String = ...) // neton.doc.annotations/ApiTag.<init>|<init>(kotlin.String;kotlin.String){}[0]
+
+    final val description // neton.doc.annotations/ApiTag.description|{}description[0]
+        final fun <get-description>(): kotlin/String // neton.doc.annotations/ApiTag.description.<get-description>|<get-description>(){}[0]
+    final val value // neton.doc.annotations/ApiTag.value|{}value[0]
+        final fun <get-value>(): kotlin/String // neton.doc.annotations/ApiTag.value.<get-value>|<get-value>(){}[0]
+}
+
+final class neton.doc/DocConfig { // neton.doc/DocConfig|null[0]
+    constructor <init>() // neton.doc/DocConfig.<init>|<init>(){}[0]
+
+    final var description // neton.doc/DocConfig.description|{}description[0]
+        final fun <get-description>(): kotlin/String // neton.doc/DocConfig.description.<get-description>|<get-description>(){}[0]
+        final fun <set-description>(kotlin/String) // neton.doc/DocConfig.description.<set-description>|<set-description>(kotlin.String){}[0]
+    final var title // neton.doc/DocConfig.title|{}title[0]
+        final fun <get-title>(): kotlin/String // neton.doc/DocConfig.title.<get-title>|<get-title>(){}[0]
+        final fun <set-title>(kotlin/String) // neton.doc/DocConfig.title.<set-title>|<set-title>(kotlin.String){}[0]
+    final var version // neton.doc/DocConfig.version|{}version[0]
+        final fun <get-version>(): kotlin/String // neton.doc/DocConfig.version.<get-version>|<get-version>(){}[0]
+        final fun <set-version>(kotlin/String) // neton.doc/DocConfig.version.<set-version>|<set-version>(kotlin.String){}[0]
+
+    final fun openApi(kotlin/Function1<neton.doc/DocPath, kotlin/Unit>): neton.doc/DocPath // neton.doc/DocConfig.openApi|openApi(kotlin.Function1<neton.doc.DocPath,kotlin.Unit>){}[0]
+    final fun scalar(kotlin/Function1<neton.doc/DocPath, kotlin/Unit>): neton.doc/DocPath // neton.doc/DocConfig.scalar|scalar(kotlin.Function1<neton.doc.DocPath,kotlin.Unit>){}[0]
+}
+
+final class neton.doc/DocExport { // neton.doc/DocExport|null[0]
+    final val coverage // neton.doc/DocExport.coverage|{}coverage[0]
+        final fun <get-coverage>(): kotlinx.serialization.json/JsonArray // neton.doc/DocExport.coverage.<get-coverage>|<get-coverage>(){}[0]
+    final val document // neton.doc/DocExport.document|{}document[0]
+        final fun <get-document>(): kotlinx.serialization.json/JsonObject // neton.doc/DocExport.document.<get-document>|<get-document>(){}[0]
+}
+
+final class neton.doc/DocPath { // neton.doc/DocPath|null[0]
+    constructor <init>(kotlin/String) // neton.doc/DocPath.<init>|<init>(kotlin.String){}[0]
+
+    final var path // neton.doc/DocPath.path|{}path[0]
+        final fun <get-path>(): kotlin/String // neton.doc/DocPath.path.<get-path>|<get-path>(){}[0]
+        final fun <set-path>(kotlin/String) // neton.doc/DocPath.path.<set-path>|<set-path>(kotlin.String){}[0]
+}
+
+final fun (neton.core/Neton.LaunchBuilder).neton.doc/doc(kotlin/Function1<neton.doc/DocConfig, kotlin/Unit> = ...) // neton.doc/doc|doc@neton.core.Neton.LaunchBuilder(kotlin.Function1<neton.doc.DocConfig,kotlin.Unit>){}[0]
+final fun neton.doc/exportDoc(kotlin.collections/List<neton.core.module/ModuleInitializer>, kotlin/Function1<neton.doc/DocConfig, kotlin/Unit>): neton.doc/DocExport // neton.doc/exportDoc|exportDoc(kotlin.collections.List<neton.core.module.ModuleInitializer>;kotlin.Function1<neton.doc.DocConfig,kotlin.Unit>){}[0]
+final fun neton.doc/exportDoc(kotlin.collections/List<neton.core.module/ModuleInitializer>, neton.http.adapter/OpenApiProfile, kotlin/Function1<neton.doc/DocConfig, kotlin/Unit>): neton.doc/DocExport // neton.doc/exportDoc|exportDoc(kotlin.collections.List<neton.core.module.ModuleInitializer>;neton.http.adapter.OpenApiProfile;kotlin.Function1<neton.doc.DocConfig,kotlin.Unit>){}[0]
