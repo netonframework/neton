@@ -71,6 +71,9 @@ require(!useLocalNetonstream || !providers.gradleProperty("netonstream.repositor
     "Choose netonstream source substitution OR artifact verification, not both."
 }
 if (useLocalNetonstream) {
+    // Use the same KLIB ABI across the local protocol builds.
+    gradle.extra["netonstream.local.kotlin"] = file("gradle/libs.versions.toml").readLines()
+        .first { it.startsWith("kotlin = ") }.substringAfter('"').substringBefore('"')
     val sourceRoot = providers.gradleProperty("netonstream.sourcesDir").orNull ?: ".."
     for (name in listOf("io", "http", "tls", "websocket")) {
         val dir = "$sourceRoot/$name"

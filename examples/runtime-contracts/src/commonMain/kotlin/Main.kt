@@ -37,23 +37,38 @@ fun main() = runReactor {
             val bytes = MessageBudget<ByteArray>(16) { it.size.toLong() }
             withActorSystem {
                 val claims = actors(sizeOf = { data: ByteArray -> data.size.toLong() }) { _: Int -> Claims(rpc, io) }
+                val counters = MessageCounters()
                 val pipeline = MessagePipeline(
                     MessageDispatcher<Int, ByteArray, Outcome<Byte>> { key, data ->
                         claims.ask(key, data, WorkDeadline.remainingOr(claims.defaultTimeout))
                     }, Dispatchers.Default, maxInFlight = 2, queueCapacity = 1,
-                    policy = MessagePolicy(totalTimeout = 2.seconds), budget = bytes,
+                    policy = MessagePolicy(totalTimeout = 2.seconds, observe = counters), budget = bytes,
                 )
                 suspend fun claim() = pipeline.dispatch(7, byteArrayOf(42)).fold(
                     { it.toInt() }, { error("Rejected $it") }, { error("Not started $it") },
                     { error("Reconcile operation 42 before retrying $it") },
                 )
+                // Repeated rejections must release every admission slot before the next valid call.
+                repeat(4) {
+                    try {
+                        val outcome = pipeline.dispatch(7, ByteArray(17))
+                        error("oversized message reached actor: ${outcome::class.simpleName}")
+                    } catch (_: MessageOverloadedException) {
+                        check(bytes.inUse == 0L && usage().messages == 0 && usage().asks == 0)
+                        check(io.inUse == 0 && io.waiting == 0L && rpc.callUsage() == CallUsage())
+                    }
+                }
+                check(seen.isEmpty())
                 check(claim() == 1)
                 check(claim() == 0)
+                check(counters[MessageOutcome.OVERLOADED] == 4L)
+                check(counters[MessageOutcome.SUCCESS] == 2L)
+                check(counters.rejectionRate == 4.0 / 6)
                 check(usage().messages == 0 && usage().asks == 0)
             }
             try {
-                rpc.requestWithin(byteArrayOf(43), Duration.ZERO)
-                error("expired call sent")
+                val reply = rpc.requestWithin(byteArrayOf(43), Duration.ZERO)
+                error("expired call returned ${reply.size} bytes")
             } catch (_: RequestTimeoutException) {
                 check(seen.size == 1)
             }

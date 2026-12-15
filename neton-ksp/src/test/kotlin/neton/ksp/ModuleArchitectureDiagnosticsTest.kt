@@ -156,6 +156,10 @@ class ModuleArchitectureDiagnosticsTest {
             entry("billing", route = route("/invoices", capabilities = "\"PROTOCOL_UPGRADE\"")),
             entry("catalog", route = route("/invoices", group = "admin")),
         )
+        val unspecified = assemble("billing,catalog", compiled)
+        val unchecked = unspecified.compile()
+        assertEquals(KotlinCompilation.ExitCode.OK, unchecked.exitCode, unchecked.messages)
+        assertContains(generated(unspecified).readText(), """\"declaredHttpCapabilities\":null""")
         val rejected = assemble("billing,catalog", compiled, "").compile()
         assertEquals(KotlinCompilation.ExitCode.COMPILATION_ERROR, rejected.exitCode, rejected.messages)
         assertContains(rejected.messages, "NETON_ARCH_MISSING_CAPABILITY: PROTOCOL_UPGRADE")
