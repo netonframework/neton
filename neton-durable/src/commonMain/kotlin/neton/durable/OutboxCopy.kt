@@ -12,6 +12,12 @@ import neton.database.api.DbContext
 data class OutboxCopyPage(val after: String?, val last: String, val rows: String, val digest: String)
 
 internal object OutboxCopy {
+    // The V084 history is unbounded. Only a sealed full database transfer includes every identity.
+    private suspend fun requireBoundedProfile(db: DbContext) {
+        if (db.fetchAll("SELECT to_regclass('nd_event_capacity') IS NOT NULL AS reusable")
+                .single().boolean("reusable")) throw MigrationBatchConflict()
+    }
+
     const val MAX_PAGE = 16
     private const val MAX_RECORDS = MAX_OUTBOX_SUBMISSIONS + MAX_OUTBOX_RECOVERY_RECEIPTS
     private const val MAX_BYTES = 2_000_000
@@ -95,6 +101,7 @@ internal object OutboxCopy {
     """
 
     suspend fun manifest(db: DbContext, installedTarget: Boolean = false): String {
+        requireBoundedProfile(db)
         if (!db.submissionSlotsIntact()) throw MigrationBatchConflict()
         val row = db.fetchAll("""
             SELECT count(*) AS total,count(*) FILTER (WHERE cursor LIKE 'r:%') AS history_count,
@@ -159,6 +166,7 @@ internal object OutboxCopy {
     }
 
     suspend fun export(db: DbContext, after: String?, limit: Int): OutboxCopyPage? {
+        requireBoundedProfile(db)
         validateCursor(after)
         require(limit in 1..MAX_PAGE)
         val continuation = OutboxContinuationTransfer.view(db)
@@ -223,6 +231,7 @@ internal object OutboxCopy {
         OutboxContinuationTransfer.install(db, plan)
 
     suspend fun applyPage(db: DbContext, plan: MigrationCutoverPlan, batch: MigrationBatch, page: OutboxCopyPage) {
+        requireBoundedProfile(db)
         val rows = (Json.parseToJsonElement(page.rows) as? JsonArray)?.map {
             it as? JsonObject ?: throw MigrationBatchConflict()
         } ?: throw MigrationBatchConflict()

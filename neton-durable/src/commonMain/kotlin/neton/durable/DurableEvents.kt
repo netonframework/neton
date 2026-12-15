@@ -66,7 +66,7 @@ class DurableEvents(
         val now = if (first == null) {
             val admission = db.fetchAll("""
                 SELECT floor(extract(epoch FROM clock_timestamp()))::bigint AS ts,
-                       count(*) FILTER (WHERE NOT details_compacted) AS active FROM nd_submission
+                       count(*) AS active FROM nd_submission WHERE NOT details_compacted
             """.trimIndent()).single()
             if (admission.long("active") + route.targets.size > maxActive) throw OutboxAdmissionRejected()
             admission.long("ts")

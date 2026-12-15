@@ -243,6 +243,11 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
     suspend fun plansEnabled(): Boolean = currentCoroutineContext()[Enlistment]?.plans
         ?: db.hasSenderPlanTable()
 
+    suspend fun reusableSlots(): Boolean = currentCoroutineContext()[Enlistment]?.reusable == true
+
+    suspend fun occupiedSlots(): String = if (reusableSlots())
+        "(SELECT count(operation_id) FROM nd_submission_slot)" else "(SELECT count(*) FROM nd_submission)"
+
     suspend fun hasSharedAdmission(): Boolean = currentCoroutineContext()[Enlistment]?.shared == true
 
     suspend fun needsEventSavepoint(): Boolean = currentCoroutineContext()[Enlistment]?.emptyInsertSafe != true
@@ -287,6 +292,11 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
         enlisted(write) {
             val binding = lockWriter(write, rejectDrain)
             val proof = checkNotNull(currentCoroutineContext()[Enlistment])
+            proof.reusable = binding.boolean("reusable")
+            if (proof.reusable && write) {
+                if (binding.boolean("continuations") || !db.submissionSlotsIntact()) throw OutboxWriterUnavailable()
+                db.fetchAll("SELECT set_config('neton.event_writer','84',true) AS version")
+            }
             proof.plans = binding.boolean("plans_enabled")
             proof.shared = write && eventOnly && binding.boolean("shared_gate")
             proof.emptyInsertSafe = write && eventOnly && binding.boolean("empty_insert_safe")
@@ -382,6 +392,7 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
     private suspend fun DbContext.fetchWriterBinding(write: Boolean, rejectDrain: Boolean): Row {
         val binding = if (write && eventOnly) fetchAll(EVENT_GATE).singleOrNull() else fetchAll("""
             SELECT resource_id, generation, writable, drain_deadline IS NOT NULL AS draining, ctid::text AS writer_tuple,
+                to_regclass('nd_event_capacity') IS NOT NULL AS reusable,
                 to_regclass('nd_result_plan') IS NOT NULL AS plans_enabled,
                 to_regclass('nd_outbox_continuation_profile') IS NOT NULL AS continuations
             FROM nd_outbox_writer
@@ -401,6 +412,7 @@ internal class DurableTransactionBridge(private val db: DbContext, private val w
         var owner: Job? = null
         var plans: Boolean? = null
         var shared = false
+        var reusable = false
         var hasIntent = false
         var emptyInsertSafe = false
         var route: Route? = null
@@ -451,17 +463,18 @@ private const val EMPTY_INSERT_SAFE = """
 
 private const val SUBMISSION_PROFILE = """
     WITH tables AS (
-        SELECT 'nd_submission'::regclass AS keys_table, to_regclass('nd_submission_slot') AS slots
+        SELECT 'nd_submission'::regclass AS keys_table, to_regclass('nd_submission_slot') AS slots,
+            to_regclass('nd_event_capacity') IS NOT NULL AS reusable
     ), profile AS MATERIALIZED (
         -- A partial installation must not silently switch to a different capacity model.
-        SELECT slots, slots IS NOT NULL AND to_regclass('nd_outbox_continuation_profile') IS NULL AS enabled
+        SELECT slots, reusable, NOT reusable AND slots IS NOT NULL AND to_regclass('nd_outbox_continuation_profile') IS NULL AS enabled
         FROM tables
-        WHERE (slots IS NULL AND to_regprocedure('nd_charge_submission_slot()') IS NULL)
+        WHERE (NOT reusable AND slots IS NULL AND to_regprocedure('nd_charge_submission_slot()') IS NULL)
            OR EXISTS (
             SELECT FROM pg_catalog.pg_attribute k
             JOIN pg_catalog.pg_attribute s ON s.attrelid=slots AND s.attname='operation_id' AND NOT s.attisdropped
             JOIN pg_catalog.pg_constraint forward_fk ON forward_fk.conrelid=keys_table
-              AND forward_fk.confrelid=slots AND forward_fk.conname='nd_submission_has_slot'
+              AND forward_fk.confrelid=slots AND forward_fk.conname=CASE WHEN reusable THEN 'nd_hot_has_slot' ELSE 'nd_submission_has_slot' END
               AND forward_fk.contype='f' AND forward_fk.convalidated
               AND forward_fk.condeferrable AND forward_fk.condeferred
               AND forward_fk.conkey=ARRAY[k.attnum] AND forward_fk.confkey=ARRAY[s.attnum]
@@ -469,7 +482,7 @@ private const val SUBMISSION_PROFILE = """
               AND reverse_fk.confrelid=keys_table AND reverse_fk.contype='f' AND reverse_fk.convalidated
               AND reverse_fk.confdeltype='r'
               AND reverse_fk.conkey=ARRAY[s.attnum] AND reverse_fk.confkey=ARRAY[k.attnum]
-            WHERE k.attrelid=keys_table AND k.attname='operation_id' AND NOT k.attisdropped
+            WHERE k.attrelid=keys_table AND k.attname=CASE WHEN reusable THEN 'hot_id' ELSE 'operation_id' END AND NOT k.attisdropped
         )
     )
 """
@@ -479,7 +492,7 @@ private const val SUBMISSION_PROFILE = """
 internal suspend fun DbContext.submissionSlotsIntact(): Boolean {
     val profile = fetchAll("""
         $SUBMISSION_PROFILE
-        SELECT slots IS NOT NULL AS charged, EXISTS (
+        SELECT reusable, slots IS NOT NULL AS charged, EXISTS (
             SELECT 1 FROM pg_catalog.pg_trigger
             WHERE tgrelid='nd_submission'::regclass AND tgname='nd_charge_submission_slot'
               AND tgfoid=to_regprocedure('nd_charge_submission_slot()') AND tgenabled IN ('O','A')
@@ -487,9 +500,10 @@ internal suspend fun DbContext.submissionSlotsIntact(): Boolean {
         ) AS charging FROM profile
     """.trimIndent()).singleOrNull() ?: return false
     if (!profile.boolean("charged")) return true
+    val hot = if (profile.boolean("reusable")) " WHERE NOT retired" else ""
     return profile.boolean("charging") && fetchAll("""
         SELECT count(*)=$MAX_OUTBOX_SUBMISSIONS AND min(slot)=1 AND max(slot)=$MAX_OUTBOX_SUBMISSIONS
-          AND count(operation_id)=(SELECT count(*) FROM nd_submission) AS intact
+          AND count(operation_id)=(SELECT count(*) FROM nd_submission$hot) AS intact
         FROM nd_submission_slot
     """.trimIndent()).single().boolean("intact")
 }
@@ -506,7 +520,7 @@ private const val EVENT_GATE = """
             ctid::text AS writer_tuple,tableoid::text AS writer_relation
         FROM nd_outbox_writer WHERE singleton AND NOT (SELECT enabled FROM profile) FOR UPDATE
     )
-    SELECT w.*, $EMPTY_INSERT_SAFE AS empty_insert_safe,
+    SELECT w.*, (SELECT reusable FROM profile) AS reusable, $EMPTY_INSERT_SAFE AS empty_insert_safe,
         to_regclass('nd_result_plan') IS NOT NULL AS plans_enabled FROM (
         SELECT *,false AS continuations FROM parallel_writer
         UNION ALL SELECT *,to_regclass('nd_outbox_continuation_profile') IS NOT NULL AS continuations FROM serial_writer

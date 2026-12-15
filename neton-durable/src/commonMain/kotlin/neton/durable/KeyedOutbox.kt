@@ -73,7 +73,7 @@ class OutboxWriterUnavailable : IllegalStateException("Outbox writer binding is 
 /**
  * PostgreSQL submission for one fixed target. The application owns the [OutboxDispatcher] lifecycle.
  * Bind to the exact Neton DbContext on the authoritative primary; authorize before each use.
- * This bounded profile admits at most 4096 distinct keys per database, including expired keys.
+ * The default profile admits 4096 lifetime identities. V084 bounds unretired targets instead.
  * Keys remain reserved; reaching the cap rejects new work rather than forgetting old identities.
  */
 class DurableClient(
@@ -230,7 +230,7 @@ class DurableClient(
         // V079 owns the physical bound. Avoid a second key lookup and an unprotected count.
         val ordinary = !continuationParent && reservedId == null
         val unused = "NOT EXISTS (SELECT 1 FROM nd_submission WHERE $SCOPED_KEY)"
-        val capacity = "(SELECT count(*) FROM nd_submission) < $MAX_OUTBOX_SUBMISSIONS"
+        val capacity = "${bridge.occupiedSlots()} < $MAX_OUTBOX_SUBMISSIONS"
         val admission = when {
             shared -> unused
             ordinary -> "$unused AND $capacity"

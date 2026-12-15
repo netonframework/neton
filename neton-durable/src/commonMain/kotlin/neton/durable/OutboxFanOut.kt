@@ -108,7 +108,7 @@ class OutboxFanOut(private val db: DbContext, private val scope: OutboxScope, wr
         val persist: suspend DbContext.() -> OutboxFanOutReceipt = {
             val prior = fetchAll("""
                 SELECT operation_id::text AS id, request_digest=$FANOUT_DIGEST AS matches,
-                    retention_until<=extract(epoch FROM clock_timestamp()) AS expired
+                    (details_compacted OR retention_until<=extract(epoch FROM clock_timestamp())) AS expired
                 FROM nd_submission WHERE namespace=:ns AND tenant=:tenant AND caller_scope=:caller AND submission_key=:key
             """.trimIndent(), lookup).singleOrNull()
             val trace = if (prior == null) currentHttpTrace() else null
@@ -124,7 +124,7 @@ class OutboxFanOut(private val db: DbContext, private val scope: OutboxScope, wr
                         SELECT gen_random_uuid() AS invocation
                         FROM (SELECT extract(epoch FROM clock_timestamp()) AS now) t
                         WHERE :accept>t.now AND :retain<=t.now+2592000
-                          AND (SELECT count(*) FROM nd_submission)+CAST(:size AS bigint)<=$MAX_OUTBOX_SUBMISSIONS
+                          AND ${bridge.occupiedSlots()}+CAST(:size AS bigint)<=$MAX_OUTBOX_SUBMISSIONS
                     ), members AS MATERIALIZED (
                         SELECT invocation, CASE WHEN value->>0='0' THEN invocation ELSE gen_random_uuid() END AS operation,
                             CASE WHEN value->>0='0' THEN CAST(:key AS text)

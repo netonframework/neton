@@ -25,11 +25,12 @@ DECLARE
     slots regclass := to_regclass('public.nd_submission_slot');
     keys_table regclass := to_regclass('public.nd_submission');
     charge regprocedure := to_regprocedure('public.nd_charge_submission_slot()');
+    reusable boolean := to_regclass('public.nd_event_capacity') IS NOT NULL;
     submission_op smallint;
     slot_op smallint;
     slot_number smallint;
 BEGIN
-    IF slots IS NULL AND charge IS NULL
+    IF NOT reusable AND slots IS NULL AND charge IS NULL
        AND NOT EXISTS (SELECT FROM pg_trigger WHERE tgrelid=keys_table AND tgname='nd_charge_submission_slot')
        AND NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid=keys_table AND conname='nd_submission_has_slot')
     THEN RETURN; END IF;
@@ -39,8 +40,9 @@ BEGIN
     LOCK TABLE public.nd_submission, public.nd_submission_slot IN ACCESS EXCLUSIVE MODE NOWAIT;
     -- Resolve each endpoint separately: a validated FK can bind unrelated columns.
     SELECT attnum INTO submission_op FROM pg_attribute
-        WHERE attrelid=keys_table AND attname='operation_id' AND NOT attisdropped
-          AND atttypid='uuid'::regtype AND attnotnull;
+        WHERE attrelid=keys_table AND NOT attisdropped AND atttypid='uuid'::regtype
+          AND ((NOT reusable AND attname='operation_id' AND attnotnull)
+               OR (reusable AND attname='hot_id' AND attgenerated='s'));
     SELECT attnum INTO slot_op FROM pg_attribute
         WHERE attrelid=slots AND attname='operation_id' AND NOT attisdropped
           AND atttypid='uuid'::regtype AND NOT attnotnull AND NOT atthasdef;
@@ -53,7 +55,7 @@ BEGIN
             AND tgtype=5 AND tgqual IS NULL AND tgnargs=0
     ) OR NOT EXISTS (
         SELECT FROM pg_constraint WHERE conrelid=keys_table AND confrelid=slots
-            AND conname='nd_submission_has_slot' AND contype='f' AND convalidated
+            AND conname=CASE WHEN reusable THEN 'nd_hot_has_slot' ELSE 'nd_submission_has_slot' END AND contype='f' AND convalidated
             AND conkey=ARRAY[submission_op] AND confkey=ARRAY[slot_op]
             AND condeferrable AND condeferred AND confdeltype='a' AND confupdtype='a'
     ) OR NOT EXISTS (
@@ -78,7 +80,8 @@ BEGIN
         SELECT FROM generate_series(1,4096) n
         WHERE NOT EXISTS (SELECT FROM public.nd_submission_slot s WHERE s.slot=n)
     ) OR EXISTS (
-        SELECT FROM public.nd_submission k FULL JOIN
+        SELECT FROM (SELECT operation_id FROM public.nd_submission k
+            WHERE NOT reusable OR (to_jsonb(k)->>'retired')::boolean IS FALSE) k FULL JOIN
             (SELECT operation_id FROM public.nd_submission_slot WHERE operation_id IS NOT NULL) s
             ON k.operation_id=s.operation_id
         WHERE k.operation_id IS NULL OR s.operation_id IS NULL
@@ -368,9 +371,22 @@ BEGIN
             ALTER TABLE public.nd_outbox_continuation_profile ENABLE TRIGGER nd_keep_outbox_continuation_profile;
         END IF;
     END IF;
+    -- No writable transition is possible during quarantine. Keep the offline
+    -- generation reservation distinct from a verified, writable V084 handoff.
+    IF to_regclass('public.nd_event_capacity') IS NOT NULL THEN
+        IF NOT EXISTS (SELECT FROM pg_trigger WHERE tgrelid='public.nd_outbox_writer'::regclass
+            AND tgname='nd_event_writer_transition' AND tgenabled='O'
+            AND tgfoid=to_regprocedure('public.nd_event_writer_transition()')) THEN
+            RAISE EXCEPTION 'Missing reusable writer guard';
+        END IF;
+        ALTER TABLE public.nd_outbox_writer DISABLE TRIGGER nd_event_writer_transition;
+    END IF;
     UPDATE public.nd_outbox_writer
        SET writable = false, generation = reserved_generation
      WHERE singleton;
+    IF to_regclass('public.nd_event_capacity') IS NOT NULL THEN
+        ALTER TABLE public.nd_outbox_writer ENABLE TRIGGER nd_event_writer_transition;
+    END IF;
     IF writer_guard='A' THEN
         ALTER TABLE public.nd_outbox_writer ENABLE ALWAYS TRIGGER nd_guard_outbox_continuation_writer_change;
     ELSIF writer_guard='O' THEN
