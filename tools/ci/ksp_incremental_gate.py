@@ -42,9 +42,13 @@ def check_build(log_path, stage, returncode):
     if not returncode:
         return
     log = log_path.read_text(errors="replace")
-    if re.search(r"https://repo\.maven\.apache\.org/maven2/[^\n ]+[^\n]*Received status code 429\b", log):
+    if re.search(r"https://(?:repo\.maven\.apache\.org|repo1\.maven\.org)/maven2/[^\n ]+[^\n]*Received status code 429\b", log):
         reason = "Maven Central throttled dependency resolution"
-        if stage == "clean" and not re.search(r"^> Task .* FAILED$|^e: .*Compilation error", log, re.M):
+        # Gradle can mark the consuming task FAILED before the compiler runs.
+        failed_task = re.search(r"^> Task .* FAILED$", log, re.M)
+        resolution = re.search(r"Could not (?:resolve|download|get resource)|Could not determine the dependencies", log)
+        compilation = re.search(r"Compilation (?:failed|error)|^e: file:|Linker command failed", log, re.M)
+        if stage == "clean" and not compilation and (not failed_task or resolution):
             raise CleanThrottle(f"{stage}: {reason} (exit {returncode})")
     elif "Could not resolve" in log:
         reason = "dependency resolution failed"
@@ -155,7 +159,7 @@ def isolated_builds(root, out, args):
                 fresh = Path(tmp) / "candidate"
                 subprocess.run(["git", "clone", "--quiet", "--no-local", "--depth=1", "--no-checkout", str(root), str(fresh)], check=True)
                 subprocess.run(["git", "checkout", "--quiet", "--detach", revision], cwd=fresh, check=True)
-                return run_stages(fresh, out, args)
+                return run_stages(fresh, out, args, alternate_central=attempt == 4)
         except CleanThrottle:
             if attempt == 4:
                 raise
@@ -167,7 +171,7 @@ def isolated_builds(root, out, args):
             time.sleep(30 * attempt)
 
 
-def run_stages(root, out, args):
+def run_stages(root, out, args, *, alternate_central=False):
     sources = out / "sources"
     sources.mkdir()
     billing = out / "billing-sources"
@@ -186,6 +190,8 @@ def run_stages(root, out, args):
                f"-Pgate.target={args.target}", f"-Pgate.sources={sources}", f"-Pgate.billingSources={billing}",
                "-Pksp.incremental=true",
                f":examples:ksp-incremental:linkReleaseExecutable{capital}"]
+    if alternate_central:
+        command[1:1] = ["-I", "tools/ci/ksp-central-fallback.init.gradle"]
     binary = fixture / f"build/bin/{args.target}/releaseExecutable" / (
         "ksp-incremental.exe" if os.name == "nt" else "ksp-incremental.kexe")
     previous = initial = None

@@ -109,7 +109,12 @@ class DependencyThrottleTest(unittest.TestCase):
             log.write_text(message)
             with self.assertRaises(CleanThrottle):
                 check_build(log, "clean", 1)
-            for stage, text in (("modify", message), ("clean", message.replace("repo.maven.apache.org", "other.invalid")),
+            blocked = "> Task :compile FAILED\nCould not resolve all files for configuration\n" + message
+            for host in ("repo.maven.apache.org", "repo1.maven.org"):
+                log.write_text(blocked.replace("repo.maven.apache.org", host))
+                with self.assertRaises(CleanThrottle):
+                    check_build(log, "clean", 1)
+            for stage, text in (("modify", message), ("clean", blocked + "\nCompilation failed"), ("clean", message.replace("repo.maven.apache.org", "other.invalid")),
                                 ("clean", "> Task :compile FAILED\n" + message)):
                 log.write_text(text)
                 with self.assertRaises(RuntimeError) as failure:
@@ -120,11 +125,16 @@ class DependencyThrottleTest(unittest.TestCase):
         root = Path(__file__).resolve().parents[2]
         sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
 
-        def attempt(repo, out, args):
-            if repo == root:
+        hosts = []
+        def attempt(repo, out, args, *, alternate_central=False):
+            hosts.append(alternate_central)
+            if len(hosts) > 1:
+                self.assertNotEqual(repo, root)
+            if len(hosts) < 4:
                 for name in ("sources", "billing-sources", "evidence.json", "clean.log", "clean-central-1.log"):
                     (out / name).write_text("first")
                 raise CleanThrottle("throttled")
+            self.assertTrue(alternate_central)
             self.assertEqual(subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip(), sha)
             self.assertFalse((repo / "examples/ksp-incremental/build").exists())
             self.assertFalse((out / "sources").exists())
@@ -134,7 +144,8 @@ class DependencyThrottleTest(unittest.TestCase):
              patch("ksp_incremental_gate.run_stages", side_effect=attempt) as run, \
              patch("ksp_incremental_gate.time.sleep"), patch("builtins.print"):
             isolated_builds(root, Path(tmp), None)
-            self.assertEqual(run.call_count, 2)
+            self.assertEqual(run.call_count, 4)
+            self.assertEqual(hosts, [False, False, False, True])
 
     def test_incremental_stages_do_not_invoke_retry(self):
         command = ["gradle"]
