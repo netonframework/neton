@@ -7,7 +7,6 @@ import re
 import secrets
 import socket
 import threading
-import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
@@ -15,9 +14,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from queue import Queue
 
-from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, request, start, stop
+from durable_dc03 import ROOT, _hold_fixture_lock, database, expect, hold_outbox_row, request, start, stop
 from durable_inbox_migration import verify_restored_control_proofs
-from durable_outbox_drain import hold_receipt
+from durable_outbox_drain import hold_receipt, wait_for
 
 
 def read_across_activation_change(sql, read):
@@ -67,17 +66,6 @@ def reject_activation_drift(sql, table, submit, *, update=False):
             DROP FUNCTION fixture_replace_activation();
             DROP SEQUENCE fixture_activation_changed;
         """)
-
-
-def wait_for(read, accept, description):
-    deadline = time.monotonic() + 10
-    while True:
-        value = read()
-        if accept(value):
-            return value
-        if time.monotonic() >= deadline:
-            raise AssertionError(f"{description}: last observed {value!r}")
-        time.sleep(.03)
 
 
 def snapshot(sql):
@@ -175,6 +163,20 @@ def run(binary, *, slots=False):
         expect(outbox(sender, "export", '{"limit":1}'), (503, b"UNKNOWN"))
         expect(outbox(sender, "drain", "60000")[0], 200)
         source_sql("UPDATE nd_outbox_writer SET drain_deadline=clock_timestamp()-interval '1 millisecond';")
+        # A blocked attempt must not revoke only part of the source or extend drain.
+        def source_state():
+            return source_sql("""
+                SELECT to_jsonb(w), (SELECT jsonb_agg(o ORDER BY operation_id) FROM nd_outbox o)
+                FROM nd_outbox_writer w;
+            """)
+
+        before_freeze = source_state()
+        with ThreadPoolExecutor(max_workers=1) as pool, hold_outbox_row(source_sql, original_op.decode()) as blocked:
+            attempt = pool.submit(outbox, sender, "freeze")
+            blocked(1)
+            # A PostgreSQL row-lock timeout reaches the fixture HTTP error handler.
+            expect(attempt.result(timeout=6)[0], 500)
+        expect(source_state(), before_freeze)
         expect(outbox(sender, "freeze"), (200, b"true"))
         release.set()
         expect(outbox(sender, "await-relay"), (200, proof["receiptId"].encode()))

@@ -364,6 +364,62 @@ def unfinished_child(binary):
         print("DC-54 Outbox PASS: unfinished child aborts before deferred flush; original key commits once")
 
 
+def bridge_rollback(binary):
+    with ExitStack() as stack:
+        uri, sql = stack.enter_context(database("outbox"))
+        sql("""ALTER DATABASE :"DBNAME" SET lock_timeout = '750ms';""")
+        token = secrets.token_hex(32)
+        _, port = start(stack, binary, "outbox", uri, token)
+        end = int(sql("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+600;"))
+        wire = json.dumps(dict(key="bridge", payload="7", deadline=end))
+
+        def join():
+            return request(port, "/outbox/join", wire, token)
+
+        def counts():
+            return sql("""SELECT (SELECT count(*) FROM outbox_fixture_business),
+                          (SELECT count(*) FROM nd_submission), count(*) FROM nd_outbox;""")
+
+        sql("""
+            CREATE SEQUENCE business_seen;
+            CREATE SEQUENCE deferred_seen;
+            CREATE FUNCTION record_business() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                PERFORM nextval('business_seen');
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER business_probe AFTER INSERT ON outbox_fixture_business
+                FOR EACH ROW EXECUTE FUNCTION record_business();
+        """)
+        with ThreadPoolExecutor(max_workers=1) as pool, hold_table(sql, "nd_outbox") as blocked:
+            pending = pool.submit(join)
+            blocked(1)
+            expect(sql("SELECT is_called FROM business_seen;"), "t")
+            # JOIN propagates the SQL timeout to the fixture HTTP error handler.
+            expect(pending.result(timeout=4)[0], 500)
+        expect(counts(), "0|0|0")
+
+        sql("""
+            CREATE FUNCTION rewrite_join() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                UPDATE nd_outbox SET message_id=gen_random_uuid() WHERE operation_id=NEW.operation_id;
+                PERFORM nextval('deferred_seen');
+                RETURN NULL;
+            END $$;
+            CREATE CONSTRAINT TRIGGER rewrite_join AFTER INSERT ON nd_outbox
+                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION rewrite_join();
+        """)
+        expect(join(), (409, b"ADMISSION_REJECTED"))
+        expect(sql("SELECT is_called FROM deferred_seen;"), "t")
+        expect(counts(), "0|0|0")
+        sql("DROP TRIGGER rewrite_join ON nd_outbox;")
+        status, operation = join()
+        expect(status, 200)
+        expect(request(port, "/outbox/find", json.dumps(dict(key="bridge")), token), (200, operation))
+        expect(counts(), "1|1|1")
+        print("DC-42/DC-54 PASS: blocked and deferred JOIN rolled back; original key recovered")
+
+
 def mixed_deadlines(binary):
     with ExitStack() as stack:
         uri, sql = stack.enter_context(database("outbox"))
@@ -680,5 +736,6 @@ if __name__ == "__main__":
     verify_persisted_event(binary)
     wrong_writer_rollback(binary)
     unfinished_child(binary)
+    bridge_rollback(binary)
     mixed_deadlines(binary)
     run(binary)

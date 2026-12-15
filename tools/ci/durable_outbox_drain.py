@@ -4,12 +4,24 @@ import json
 import secrets
 import sys
 import threading
+import time
 from concurrent.futures import Future
 from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from durable_dc03 import database, expect, hold_outbox_row, request, start
+
+
+def wait_for(read, accept, description):
+    deadline = time.monotonic() + 10
+    while True:
+        value = read()
+        if accept(value):
+            return value
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"{description}: last observed {value!r}")
+        time.sleep(.03)
 
 
 def hold_receipt(stack, receiver, recv_sql, token, envelopes=None, observe=None, *, drop_reply=False):
@@ -220,7 +232,7 @@ def run_case(binary, *, past_cutoff, freeze_before_receipt=False, cross_at=None)
         expect(recv_sql("SELECT count(*) FROM nd_dc03_inbox;"), "1")
 
 
-def run_takeover(binary):
+def run_takeover(binary, *, interrupt=False, expire=False):
     with ExitStack() as stack:
         send_uri, send_sql = stack.enter_context(database("outbox"))
         recv_uri, recv_sql = stack.enter_context(database("receiver"))
@@ -230,7 +242,7 @@ def run_takeover(binary):
         old_proxy, old_committed, old_release = hold_receipt(stack, receiver, recv_sql, token, envelopes)
         new_proxy, new_committed, new_release = hold_receipt(stack, receiver, recv_sql, token, envelopes)
         send_sql("UPDATE nd_outbox_writer SET dispatch_limit=1;")
-        _, old_worker = start(stack, binary, "outbox", send_uri, token, old_proxy, outbox_drain=True)
+        old_process, old_worker = start(stack, binary, "outbox", send_uri, token, old_proxy, outbox_drain=True)
         stack.callback(old_release.set)
 
         def post(port, op, body=""):
@@ -242,13 +254,39 @@ def run_takeover(binary):
                 FROM nd_outbox;
             """).split("|")
 
-        expiry = int(send_sql("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+600;"))
+        expiry = int(send_sql("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint;")) + (6 if expire else 600)
         expect(post(old_worker, "submit", json.dumps({"key": "old-lease", "payload": "7", "deadline": expiry}))[0], 200)
         proof = old_committed.result(timeout=15)
         old = state()
         expect(old[:2], ["LEASED", "1"])
         expect(old[3], "-")
         expect(old[2] != "-", True)
+
+        if interrupt:
+            with hold_outbox_row(send_sql, proof["identity"]["invocationId"]) as blocked:
+                old_release.set()
+                blocked(1)
+                old_process.kill()
+                old_process.wait(timeout=5)
+            expect(state(), old)
+
+        if expire:
+            # Let the original envelope expire without editing its identity or lease.
+            send_sql("SELECT pg_sleep_until(to_timestamp(accept_until)) FROM nd_outbox;")
+            _, restarted = start(stack, binary, "outbox", send_uri, token, new_proxy, outbox_drain=True)
+            stack.callback(new_release.set)
+            wait_for(state, lambda row: row[0] == "QUARANTINED", "expired ambiguous delivery")
+            expect(state(), ["QUARANTINED", "1", "-", "-"])
+            expect(send_sql("SELECT last_outcome FROM nd_outbox;"), "UNCONFIRMED")
+            expect(post(restarted, "find", json.dumps({"key": "old-lease"})),
+                   (200, b"EXPIRED"))
+            expect(len(envelopes), 1)
+            status, reply = post(receiver, "receive", envelopes[0])
+            expect(status, 200)
+            expect(json.loads(reply), proof)
+            expect(recv_sql("SELECT balance,applies FROM ledger;"), "7|1")
+            print("DC-05/DC-17 PASS: expired ambiguous delivery quarantined without resend; original receipt recovered")
+            return
 
         # Move only the persisted cutoff, not either worker's socket deadline.
         expect(send_sql("""
@@ -266,15 +304,16 @@ def run_takeover(binary):
         expect(envelopes, [envelopes[0], envelopes[0]])
 
         receipt = proof["receiptId"]
-        old_release.set()
-        expect(post(old_worker, "await-relay"), (200, receipt.encode()))
-        expect(state(), new)
+        if not interrupt:
+            old_release.set()
+            expect(post(old_worker, "await-relay"), (200, receipt.encode()))
+            expect(state(), new)
         new_release.set()
         expect(post(new_worker, "await-relay"), (200, receipt.encode()))
         expect(state(), ["HANDED_OFF", "2", "-", receipt])
         expect(recv_sql("SELECT balance,applies FROM ledger;"), "7|1")
         expect(recv_sql("SELECT count(*) FROM nd_dc03_inbox;"), "1")
-    print("DC-05 Outbox PASS: replaced worker could not settle the new lease; same envelope and receipt, one effect")
+    print(f"DC-05 Outbox PASS (interrupt={interrupt}): takeover with same envelope and receipt, one effect")
 
 
 def run(binary):
@@ -287,6 +326,8 @@ def run(binary):
         run_case(binary, past_cutoff=True, cross_at=stage)
         print(f"Outbox migration PASS: live lease fenced across drain cutoff during {stage}")
     run_takeover(binary)
+    run_takeover(binary, interrupt=True)
+    run_takeover(binary, interrupt=True, expire=True)
 
 
 if __name__ == "__main__":
