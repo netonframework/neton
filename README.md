@@ -63,6 +63,22 @@ Neton is a production-ready, engineering-focused web framework that differs from
 
 See the [payment walkthrough](https://neton.tech/guide/typed-business.html) for wiring and rollback checks. The default PostgreSQL outbox retains at most 4,096 submission identities per database. [Optional V084](neton-durable/sql/postgresql/maintenance/reusable_event_slots.md) lets standalone event stores reuse slots while retaining exact keys and receipts.
 
+## API documentation (1.2.0 proposal)
+
+The proposed `neton-doc` module derives contracts from routes and serializers. Use `doc()` for application defaults or specify a title and API version. OpenAPI is the first exporter and Scalar the first viewer. The public API below is pending implementation.
+
+```kotlin
+Neton.run(args) {
+    http()
+    doc {
+        title = "MMORPG Server API"
+        version = "1.0.0"
+    }
+}
+```
+
+See [defaults, annotations and publication](https://neton.tech/guide/api-docs.html).
+
 ## Framework Comparison
 
 | Dimension | Neton (Kotlin/Native) | Spring Boot (Java) | Rust (Actix/Axum) | Go (Gin/Fiber) | Node.js (Express/Nest) |

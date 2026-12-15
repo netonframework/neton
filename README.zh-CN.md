@@ -39,6 +39,22 @@ Neton 是一个面向生产环境、工程化 Web 框架，它与传统 JVM 框�
 
 [支付交付示例](https://neton.tech/zh-hans/guide/typed-business.html) 展示装配和回滚验证。默认 PostgreSQL Outbox 每库最多保留 4096 个提交身份。[可选 V084](neton-durable/sql/postgresql/maintenance/reusable_event_slots.md) 允许独立事件库在保留原键和回执的同时复用槽位。
 
+## API 文档（1.2.0 候选设计）
+
+拟议的 `neton-doc` 模块从路由与序列化声明提取契约。`doc()` 使用应用默认值，也可指定标题与 API 版本。首个导出器为 OpenAPI，交互界面采用 Scalar。以下公共 API 尚未实现。
+
+```kotlin
+Neton.run(args) {
+    http()
+    doc {
+        title = "MMORPG Server API"
+        version = "1.0.0"
+    }
+}
+```
+
+查看[默认行为、注解与发布方式](https://neton.tech/zh-hans/guide/api-docs.html)。
+
 ## 🧠 快速理解
 
 | 维度 | Neton (Kotlin/Native) | Spring Boot (Java) | Rust (Actix/Axum) | Go (Gin/Fiber) | Node.js (Express/Nest) |
