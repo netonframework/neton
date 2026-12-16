@@ -16,7 +16,11 @@ gradle() {
     if [[ "$MODE" == recovered_late ]] && (( $(wc -l < "$CASE_DIR/calls") == 5 )); then
         return 0
     fi
-    if [[ "$MODE" == task_failure ]]; then
+    if [[ "$MODE" == baseline* ]]; then
+        echo '> Task :neton-http:verifyPublishedTransportBaseline'
+        echo '> Task :neton-websocket:verifyPublishedTransportBaseline FAILED'
+    fi
+    if [[ "$MODE" == task_failure || "$MODE" == baseline_then_test ]]; then
         echo '> Task :neton-redis:linuxX64Test FAILED'
     fi
     case "$MODE" in
@@ -38,8 +42,10 @@ source "$1" "$CASE_DIR/gradle" gradle
 
 
 class GradleCentralRetryTest(unittest.TestCase):
-    def test_retry_only_before_tasks_and_preserve_exit_status(self):
+    def test_retry_only_before_mutating_tasks_and_preserve_exit_status(self):
         for mode, limit, status, calls, delays in (
+            ("baseline", "2", 7, 2, ["30"]),
+            ("baseline_then_test", "2", 7, 1, []),
             ("files", "2", 7, 2, ["30"]),
             ("coordinate", "2", 7, 2, ["30"]),
             ("download", "2", 7, 2, ["30"]),

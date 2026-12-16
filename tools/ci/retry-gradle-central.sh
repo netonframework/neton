@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Normal invocations stop retrying once a Gradle task starts. The explicitly
+# Only the two read-only transport dependency checks may start before a retry. The explicitly
 # selected Durable link invocation has no test tasks or external fixtures.
 set -euo pipefail
 if (( $# < 2 )); then
@@ -32,7 +32,10 @@ for ((attempt = 1; attempt <= max_attempts; attempt++)); do
   fi
 
   if (( attempt == max_attempts )) ||
-     { [[ "$link_only" == false ]] && grep -Eq '^[[:space:]]*> Task ' "$log"; } ||
+     { [[ "$link_only" == false ]] && awk '
+         /^[[:space:]]*> Task / && !/^[[:space:]]*> Task :neton-(http|websocket):verifyPublishedTransportBaseline( |$)/ { started=1 }
+         END { exit !started }
+       ' "$log"; } ||
      ! grep -Eq 'Could not resolve (all )?(artifacts|dependencies|files|[^ ]+:[^ ]+:[^ ]+)|Could not download |Repository MavenRepo is disabled' "$log" ||
      ! grep -Eq "Could not (GET|HEAD) 'https://repo\.maven\.apache\.org/maven2/[^']+'\. Received status code 429 from server" "$log"; then
     exit "$status"
