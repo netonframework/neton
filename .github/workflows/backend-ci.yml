@@ -409,10 +409,13 @@ jobs:
     needs: [reference-release, framework-checks, native-core-checks, postgres-contracts, durable-http-contracts, durable-contract-shards, redis-contracts, ksp-incremental, ksp-arm64-build, ksp-arm64-runtime, api-abi, candidate-artifacts, public-app, dependency-baseline, transport-stability, transport-arm64-runtime]
     runs-on: ubuntu-24.04
     steps:
+      - uses: actions/checkout@v7.0.1
       - name: Require every gate on this candidate
         env:
           RESULTS: ${{ toJSON(needs) }}
-        run: python3 -c 'import json, os; results=json.loads(os.environ["RESULTS"]); assert len(results)==15 and all(job["result"]=="success" for job in results.values()), results'
+        run: |
+          python3 -m unittest discover -s tools/ci -p test_release_gates.py
+          python3 tools/ci/verify_release_gates.py
 
   postgres-contracts:
     runs-on: ubuntu-24.04
