@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "capturedAt": "2026-11-09",
+  "capturedAt": "2026-12-16",
   "group": "com.netonstream",
   "toolchain": {
     "kotlin": "2.5.0",
@@ -13,23 +13,23 @@
       "name": "io",
       "role": "core",
       "repository": "https://github.com/netonframework/io",
-      "tag": "io-v0.4.1",
-      "revision": "8b531d7d65e61e811b4af939a1d08ada7f42f33d",
+      "tag": "io-v0.5.0",
+      "revision": "01867e359ce25e8843fe62293764c49516fd8a89",
       "artifacts": [
         {
           "name": "io",
-          "version": "0.4.1",
+          "version": "0.5.0",
           "sha256": {
-            "pom": "b54517dec4d1b087e189ed03c1ce106217a116fc166df92021313a77ed05ec88",
-            "module": "af7f6a2fd499d79408ab9ce532b5d137542b7d22e2285a1c303b8fe4c8ae9505"
+            "pom": "c4e070c7573bf1750f8da22e668770e721a3ef71162712c510a16b53830636d0",
+            "module": "cb2c676bf9bec85602319dc9ca0a07e54ea9f2189c78e047fe0f4cd75b6e66c1"
           }
         },
         {
           "name": "io-testkit",
-          "version": "0.4.1",
+          "version": "0.5.0",
           "sha256": {
-            "pom": "71b40032730487e32f86b7470c4a1f8ec3627126c5a40ca0e27c54e044b6602c",
-            "module": "ea80c2cc353cff30db0049268dde39bbd6bacfb5adfd17fa717e0a9fc6a6741b"
+            "pom": "9c33080acdf26c4cb2e8fb30ed2a40219acfdc4cb9157475548721e755a2222d",
+            "module": "0fdceb64a9f0b5161a5bfa18455a32c17bc9a865bc3072fd400c496fb24245d6"
           }
         }
       ]
@@ -38,15 +38,15 @@
       "name": "http",
       "role": "core",
       "repository": "https://github.com/netonframework/http",
-      "tag": "v0.3.1",
-      "revision": "da921304193fe99b552e1ab3386c4217cb59367a",
+      "tag": "v0.4.0",
+      "revision": "2ad028dc9574dd090f8dc53a5a1f745cb8e4b311",
       "artifacts": [
         {
           "name": "http",
-          "version": "0.3.1",
+          "version": "0.4.0",
           "sha256": {
-            "pom": "2899dc8c6f5328672e19216426c046110b305aac64810c2a32be2208d6a2eade",
-            "module": "625452982864672036b3446c4a0b0679a215c6678c17c89e13c43a015af0e876"
+            "pom": "6142764f091e1881a0fb09f6245a98cc2d577d847991f41f3d058373a617c930",
+            "module": "8ffb75541cbd733e197a9160ce38362ec3040c7e92fa4f7f09bd24e171e2997f"
           }
         }
       ]
@@ -55,15 +55,15 @@
       "name": "websocket",
       "role": "optional-framework",
       "repository": "https://github.com/netonframework/websocket",
-      "tag": "v0.3.1",
-      "revision": "f124a2008f7845613733faf00fb85d754dddc7e2",
+      "tag": "v0.4.0",
+      "revision": "4f9d81e8223a1105a73508f998f69db78fd47d28",
       "artifacts": [
         {
           "name": "websocket",
-          "version": "0.3.1",
+          "version": "0.4.0",
           "sha256": {
-            "pom": "8a888eb656e699b7888403ded23df784b5f761d09b11328b04e47a162f08a029",
-            "module": "334cd4617e1a5035bde27c3327fde5a0fc84ccf18bc50ab95ef25a4e998067ed"
+            "pom": "660f46974f7355d7adc087b94c35aa16b5d89239be5095575aa127f199316ebe",
+            "module": "f61f18448d414603853461f76c3f456086cdbc8cfbc321eb6e2594a546640d4d"
           }
         }
       ]
@@ -89,31 +89,31 @@
       "name": "tls",
       "role": "core",
       "repository": "https://github.com/netonframework/tls",
-      "tag": "v0.3.1",
-      "revision": "fe1689a26f3827459dc424dae65a9da4c3dab9da",
+      "tag": "v0.4.0",
+      "revision": "13821ef35ff76e7a694d9e2b99ee3c9f68d8346a",
       "artifacts": [
         {
           "name": "tls",
-          "version": "0.3.1",
+          "version": "0.4.0",
           "sha256": {
-            "pom": "caf7f2968d3facf5866d66676ace12815bf59b341a6e0f287328ea9eabefbac9",
-            "module": "e5951e17c271bd065d766633238a73c665da37df032bb15f7cfad37eaaafc428"
+            "pom": "28b0a2ef62629729601a38513d9c71f4276ef57186db24fcf949b3002050b8f6",
+            "module": "8a99d93ff8aad36b6436d9b76be9cf4bd615dcf51adbe81831bd32b775d7b402"
           }
         },
         {
           "name": "tls-http",
-          "version": "0.3.1",
+          "version": "0.4.0",
           "sha256": {
-            "pom": "59f494c1db7fbf568a350674774153e6008bf7018811222b551dbb6df09ad587",
-            "module": "4da59c6345807f6447a0a576745baca21f8c86f871eb96bfbaa3c3fa870ce8f8"
+            "pom": "0dfe2637100fef2fc458985dac3f024924665c46dbe2fe8801b9c57d52050b02",
+            "module": "536319f231a21f556cf97bb074c9fe905ea0fc18e9221d68d11b2e762e5eb78f"
           }
         },
         {
           "name": "tls-websocket",
-          "version": "0.3.1",
+          "version": "0.4.0",
           "sha256": {
-            "pom": "68a88de8e14c045dc954311f77f4889e294f1a886674017c008dd6d2b0631606",
-            "module": "5bb5e8e4280e0fb535a5ec96e8f561f13e53cb307832eef15b91027d48d03626"
+            "pom": "bd845d22f87226f4efbb15dea0804a653b070c71c608598630bfa3d89dc309fe",
+            "module": "a31b518566ab0e40d2456c7b63aa2fc17bf7a06578e3b808af1d204e5d93becb"
           }
         }
       ]
