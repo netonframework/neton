@@ -304,11 +304,7 @@ def start(stack, binary, role, uri, token, relay_port=None, target="ledger", sag
     env.update({"DC03_SAGA_" + key: value for key, value in (control or {}).items()})
     env.update({"DC03_PAYLOAD_" + key: value for key, value in (payload or {}).items()})
     log = stack.enter_context((work / "process.log").open("wb"))
-    command = [binary]
-    if role == "receiver":
-        command = ["gdb", "--batch", "-nx", "--return-child-result", "-ex", "set print frame-arguments none",
-                   "-ex", "set disable-randomization off", "-ex", "run", "-ex", "bt 35", "--args", binary]
-    proc = subprocess.Popen(command, cwd=work, env=env, stdout=log, stderr=log)
+    proc = subprocess.Popen([binary], cwd=work, env=env, stdout=log, stderr=log)
     stack.callback(stop, proc)
     if role == "receiver":
         def report_exit():
@@ -319,8 +315,8 @@ def start(stack, binary, role, uri, token, relay_port=None, target="ledger", sag
                 source.seek(max(0, os.fstat(source.fileno()).st_size - 16384))
                 tail = source.read().decode(errors="replace")
             for line in tail.splitlines():
-                if re.match(r"^#[0-9]+ ", line):
-                    print(line.split(" (")[0][:210], flush=True)
+                if ".kexe(" in line or ".so." in line and "(" in line:
+                    print(line[:250], flush=True)
             errors = re.findall(r"\b[\w.]+(?:Error|Exception)\b", tail)
             frames = re.findall(r"kfun:([\w.#$]+)", tail)
             print(f"DC-03 receiver frames={frames[:12]}", flush=True)

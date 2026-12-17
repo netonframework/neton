@@ -34,7 +34,7 @@ jobs:
           java-version: '17'
           cache: gradle
       - run: |
-          command -v gdb
+          cc -fPIC -c tools/ci/receiver_trace.c -o "$RUNNER_TEMP/trace.o"
           bash tools/ci/checkout-protocols.sh
           bash tools/ci/retry-gradle-central.sh "$RUNNER_TEMP/release-gradle" \
             ./gradlew --no-daemon -Pnetonstream.local=true -Pneton.database.driver=postgres \
