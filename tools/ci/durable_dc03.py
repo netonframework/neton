@@ -314,12 +314,10 @@ def start(stack, binary, role, uri, token, relay_port=None, target="ledger", sag
             with (work / "process.log").open("rb") as source:
                 source.seek(max(0, os.fstat(source.fileno()).st_size - 16384))
                 tail = source.read().decode(errors="replace")
-            for line in tail.splitlines():
-                if ".kexe(" in line or ".so." in line and "(" in line:
-                    print(line[:250], flush=True)
-                    offset = re.search(r"\.kexe\(\+(0x[0-9A-Fa-f]+)\)", line)
-                    if offset:
-                        subprocess.run(["addr2line", "-f", "-e", binary, offset[1]])
+            addresses = re.findall(r"^TRACE (0x[0-9a-f]+) (0x[0-9a-f]+)$", tail, re.M)
+            if addresses:
+                names = subprocess.check_output(["addr2line", "-f", "-e", binary, *[a for pair in addresses for a in pair]], text=True)
+                print("DC11 trace", [n[:135] for n in names.splitlines()[::2] if n != "??"][:24], flush=True)
             errors = re.findall(r"\b[\w.]+(?:Error|Exception)\b", tail)
             frames = re.findall(r"kfun:([\w.#$]+)", tail)
             print(f"DC-03 receiver frames={frames[:12]}", flush=True)

@@ -39,4 +39,6 @@ jobs:
           bash tools/ci/retry-gradle-central.sh "$RUNNER_TEMP/release-gradle" \
             ./gradlew --no-daemon -Pnetonstream.local=true -Pneton.database.driver=postgres \
             :examples:durable-dc03:linkReleaseExecutableLinuxX64
-      - run: python3 -Bu tools/ci/durable_outbox_dispatch.py examples/durable-dc03/build/bin/linuxX64/releaseExecutable/durable-dc03.kexe --clock-jumps-only
+      - run: |
+          file examples/durable-dc03/build/bin/linuxX64/releaseExecutable/durable-dc03.kexe
+          python3 -Bu tools/ci/durable_outbox_dispatch.py examples/durable-dc03/build/bin/linuxX64/releaseExecutable/durable-dc03.kexe --clock-jumps-only
