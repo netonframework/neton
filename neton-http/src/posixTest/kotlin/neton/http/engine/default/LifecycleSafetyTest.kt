@@ -134,6 +134,8 @@ class LifecycleSafetyTest {
             withTimeout(5_000) { ended.await(); while (server.adapter.inFlightRequests != 0) yield() }
             client.send(getRequest("/ok"))
             assertEquals("ok", client.readResponse().text)
+            // A buffered reply can reach the client before the handler releases its only permit.
+            withTimeout(5_000) { while (server.adapter.inFlightRequests != 0) yield() }
             client.send("HEAD /buffered HTTP/1.1\r\nHost: localhost\r\n\r\n")
             assertEquals("5", client.readResponse(headRequest = true).header("content-length"))
         } finally { client.close(); server.stop() }

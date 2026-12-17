@@ -349,7 +349,7 @@ def recover_saturated_outage(binary, *, skew=False, outage_seconds=60):
         sender_uri, sql = stack.enter_context(database("outbox"))
         receiver_uri, recv_sql = stack.enter_context(database("receiver"))
         auth = secrets.token_hex(32)
-        _, receiver = start(stack, binary, "receiver", receiver_uri, auth)
+        receiver_proc, receiver = start(stack, binary, "receiver", receiver_uri, auth)
         producers = [start(stack, binary, "outbox", sender_uri, auth)[1] for _ in range(2)]
         expires = int(sql("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+600;")) + (3600 if skew else 0)
 
@@ -440,6 +440,8 @@ def recover_saturated_outage(binary, *, skew=False, outage_seconds=60):
         def until(statement, wanted):
             deadline = time.monotonic() + 12
             while sql(statement) != wanted:
+                if receiver_proc.poll() is not None:
+                    raise AssertionError(f"DC-11 receiver exited during recovery: {receiver_proc.returncode}")
                 if time.monotonic() >= deadline:
                     raise AssertionError(f"did not reach {wanted!r}: {sql(statement)!r}")
                 time.sleep(.025)
@@ -527,6 +529,7 @@ def recover_saturated_outage(binary, *, skew=False, outage_seconds=60):
         finally:
             release.set()
         until("SELECT count(*) FROM nd_outbox WHERE delivery_state='HANDED_OFF' AND receipt_id IS NOT NULL;", "25")
+        expect(receiver_proc.poll(), None)
         expect(peak, 2)
         expect(len(wires), 25)
         expect(recv_sql("SELECT balance,applies FROM ledger;"), "75|25")

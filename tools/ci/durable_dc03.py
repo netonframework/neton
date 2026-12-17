@@ -5,6 +5,7 @@ import hashlib
 import http.client
 import json
 import os
+import re
 import secrets
 import socket
 import subprocess
@@ -305,6 +306,19 @@ def start(stack, binary, role, uri, token, relay_port=None, target="ledger", sag
     log = stack.enter_context((work / "process.log").open("wb"))
     proc = subprocess.Popen([binary], cwd=work, env=env, stdout=log, stderr=log)
     stack.callback(stop, proc)
+    if role == "receiver":
+        def report_exit():
+            if proc.poll() in (None, 0):
+                return
+            # Keep fixture tokens, connection strings and request data out of CI.
+            with (work / "process.log").open("rb") as source:
+                source.seek(max(0, os.fstat(source.fileno()).st_size - 16384))
+                tail = source.read().decode(errors="replace")
+            errors = re.findall(r"\b[\w.]+(?:Error|Exception)\b", tail)
+            frames = re.findall(r"kfun:([\w.#$]+)", tail)
+            print(f"DC-03 receiver frames={frames[:12]}", flush=True)
+            print(f"DC-03 receiver exit={proc.returncode}, exception types={errors[-6:]}", flush=True)
+        stack.callback(report_exit)
     deadline = time.monotonic() + 20
     while proc.poll() is None and time.monotonic() < deadline:
         try:
