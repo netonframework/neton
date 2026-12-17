@@ -317,6 +317,9 @@ def start(stack, binary, role, uri, token, relay_port=None, target="ledger", sag
             for line in tail.splitlines():
                 if ".kexe(" in line or ".so." in line and "(" in line:
                     print(line[:250], flush=True)
+                    offset = re.search(r"\.kexe\(\+(0x[0-9A-Fa-f]+)\)", line)
+                    if offset:
+                        subprocess.run(["addr2line", "-f", "-e", binary, offset[1]])
             errors = re.findall(r"\b[\w.]+(?:Error|Exception)\b", tail)
             frames = re.findall(r"kfun:([\w.#$]+)", tail)
             print(f"DC-03 receiver frames={frames[:12]}", flush=True)
