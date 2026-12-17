@@ -16,6 +16,17 @@ class ReleaseGatesTest(unittest.TestCase):
         self.assertCountEqual([job.strip() for job in needs[1].split(",")], REQUIRED)
         verify(self.results)
 
+    def test_durable_coverage(self):
+        # The aggregate result stays green if someone removes a suite from the matrix.
+        workflow = Path(__file__).resolve().parents[2] / ".github/workflows/backend-ci.yml"
+        shards = workflow.read_text().split("\n  durable-contract-shards:\n", 1)[1]
+        suites = re.search(r"(?m)^        suite: \[([^\]]+)\]", shards)
+        self.assertIsNotNone(suites)
+        self.assertCountEqual([item.strip() for item in suites[1].split(",")],
+                              ["delivery", "result", "saga", "objects", "uploads"])
+        for job in ("durable-http-contracts", "durable-contract-shards", "durable-release-cost"):
+            self.assertIn(job, REQUIRED)
+
     def test_missing_or_replaced_job(self):
         del self.results["ksp-arm64-runtime"]
         with self.assertRaises(ValueError):
@@ -26,5 +37,6 @@ class ReleaseGatesTest(unittest.TestCase):
 
     def test_every_job_must_succeed(self):
         for status in ("failure", "cancelled", "skipped", None):
-            with self.subTest(status=status), self.assertRaises(ValueError):
-                verify({**self.results, "reference-release": {"result": status}})
+            for job in REQUIRED:
+                with self.subTest(job=job, status=status), self.assertRaises(ValueError):
+                    verify({**self.results, job: {"result": status}})

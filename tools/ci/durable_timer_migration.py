@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 from datetime import datetime, timezone
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -296,6 +297,25 @@ def routed_timer_bridge(stack, entry, env, origin, destination):
             destination("INSERT INTO nd_management_audit SELECT * FROM saved_timer_audits; DROP TABLE saved_timer_audits;")
         check_commands(available=True)
         print("DC-31 routed timer PASS: digest conflict, missing audit UNKNOWN, original receipts and audit times restored")
+        # Race original and changed requests after authority and audit recovery.
+        # Both APPLIED and CONFLICT are durable decisions, not new commands.
+        def replay(case):
+            command, _, changed = case
+            data = dict(command, replay=True)
+            if changed:
+                data["digest"] = "c" * 64
+            return request(port, "/timer-routed/command", json.dumps(data), token)
+
+        cases = [(cmd, receipt, changed) for cmd, receipt, _ in commands for changed in (False, True)] * 2
+        with ThreadPoolExecutor(4) as pool:
+            for (_, receipt, changed), (status, raw) in zip(cases, pool.map(replay, cases)):
+                if changed:
+                    expect((status, raw), (409, b"ID_CONFLICT"))
+                else:
+                    expect(status, 200)
+                    expect(json.loads(raw), receipt)
+        check_commands(available=True)
+        print("DC-31/DC-40 timer replay PASS: concurrent retries retained both decisions and audit rows")
         # A valid stored digest is insufficient if a late write changed the drained audit.
         seal = origin("SELECT to_jsonb(f) FROM nd_timer_cutover f WHERE scope='transfer';")
         def shift_audit(sign):

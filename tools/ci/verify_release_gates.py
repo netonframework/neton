@@ -6,6 +6,7 @@ import os
 REQUIRED = {
     "reference-release", "framework-checks", "native-core-checks",
     "postgres-contracts", "durable-http-contracts", "durable-contract-shards",
+    "durable-release-cost",
     "redis-contracts", "ksp-incremental", "ksp-arm64-build", "ksp-arm64-runtime",
     "api-abi", "candidate-artifacts", "public-app", "dependency-baseline",
     "transport-stability", "transport-arm64-runtime",

@@ -142,7 +142,30 @@ def run(binary):
         rejects("SELECT nd_legacy_outbox.freeze(:'p',:'e');", "retains a write path", p=PLAN, e=EVIDENCE)
         sql('SET ROLE :"role"; UPDATE nd_legacy_outbox.source_event SET state=state;', role=role)
         sql("REVOKE UPDATE (state) ON nd_legacy_outbox.source_event FROM PUBLIC;")
-        sql("SELECT nd_legacy_outbox.freeze(:'p',:'e');", p=PLAN, e=EVIDENCE)
+        # A connection established before freeze can retain a prepared write plan.
+        # Exercise that plan once before revocation, then reuse the same session.
+        with ThreadPoolExecutor(1) as reader, subprocess.Popen(
+            ["psql", "-XqAtw", "-v", "ON_ERROR_STOP=1", "-v", "VERBOSITY=verbose",
+             "-v", f"role={role}", "-d", source], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True,
+        ) as stale:
+            try:
+                stale.stdin.write("""
+                    SET ROLE :"role";
+                    PREPARE old_write AS UPDATE nd_legacy_outbox.source_event SET state=state WHERE false;
+                    EXECUTE old_write;
+                    SELECT 'ready';
+                """.strip() + "\n")
+                stale.stdin.flush()
+                expect(reader.submit(stale.stdout.readline).result(timeout=10).strip(), "ready")
+                sql("SELECT nd_legacy_outbox.freeze(:'p',:'e');", p=PLAN, e=EVIDENCE)
+                _, error = stale.communicate("EXECUTE old_write;\n", timeout=10)
+                expect(stale.returncode, 3)
+                expect("42501" in error, True)
+            finally:
+                if stale.poll() is None:
+                    stale.kill()
+        print("DC-13/DC-27 prepared writer PASS: the pre-freeze PostgreSQL session lost its cached write path")
         rejects('SET ROLE :"role"; UPDATE nd_legacy_outbox.source_event SET state=state;', "42501", role=role)
         rejects("UPDATE nd_legacy_outbox.source_event SET state=state;", "legacy Outbox is not writable")
         rejects("SELECT nd_legacy_outbox.freeze(:'p','other evidence');", "drain evidence changed", p=PLAN)
