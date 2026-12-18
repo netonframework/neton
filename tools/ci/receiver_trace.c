@@ -4,7 +4,8 @@
 #include <execinfo.h>
 #include <signal.h>
 #include <unistd.h>
-static void report(int sig) {
+static void report(int sig, siginfo_t *info_sig, void *ctx) {
+    dprintf(2,"TRACE crash %p\n", info_sig->si_addr);
     void *frames[48];
     int count = backtrace(frames, 48);
     for(int i=0;i<count;i++){
@@ -15,5 +16,6 @@ static void report(int sig) {
     _exit(128 + sig);
 }
 __attribute__((constructor)) static void setup(void) {
-    signal(SIGSEGV, report);
+    struct sigaction action = { .sa_flags = SA_SIGINFO, .sa_sigaction = report };
+    sigaction(SIGSEGV, &action, NULL);
 }

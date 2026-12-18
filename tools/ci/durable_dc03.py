@@ -314,10 +314,12 @@ def start(stack, binary, role, uri, token, relay_port=None, target="ledger", sag
             with (work / "process.log").open("rb") as source:
                 source.seek(max(0, os.fstat(source.fileno()).st_size - 16384))
                 tail = source.read().decode(errors="replace")
+            print("::notice::fault", re.findall(r"TRACE crash (0x[0-9a-f]+)",tail),flush=True)
             addresses = re.findall(r"^TRACE (0x[0-9a-f]+) (0x[0-9a-f]+)$", tail, re.M)
             if addresses:
                 pc = int(addresses[2][0],16)
                 print("::notice::PC", subprocess.check_output(["objdump","-d",f"--start-address={pc-96}", f"--stop-address={pc+48}",binary],text=True).replace("\n","|")[-2400:],flush=True)
+                print("::notice::inline",subprocess.check_output(["addr2line","-f","-i","-e",binary,hex(pc)],text=True).replace("\n","|")[:1700],flush=True)
                 names = subprocess.check_output(["addr2line", "-f", "-e", binary, *[pair[0] for pair in addresses]], text=True)
                 print("::notice::source",names.splitlines()[4:8],flush=True)
                 print("::notice::DC11 trace", [n[:175] for n in names.splitlines()[::2] if n != "??"][:40], flush=True)
