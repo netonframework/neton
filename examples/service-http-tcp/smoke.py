@@ -161,7 +161,7 @@ def exercise(process, tcp, web, redis, seconds):
         assert idle.recv(1) == b""
 
 
-def main(binary, cwd, redis, seconds):
+def configure(cwd, redis=None):
     with socket.socket() as a, socket.socket() as b:
         for sock in (a, b):
             sock.bind(("127.0.0.1", 0))
@@ -173,6 +173,11 @@ def main(binary, cwd, redis, seconds):
     if redis:
         (cwd / "config/database.conf").write_text('[default]\ndriver = "MEMORY"\nmaxConnections = 1\n')
         (cwd / "config/redis.conf").write_text(f'host = "127.0.0.1"\nport = {redis[1]}\nkeyPrefix = "fixture"\n')
+    return tcp, web
+
+
+def main(binary, cwd, redis, seconds):
+    tcp, web = configure(cwd, redis)
     for occupied, free in ((tcp, web), (web, tcp)):
         with socket.socket() as blocker:
             blocker.bind(occupied)

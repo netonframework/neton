@@ -7,6 +7,9 @@ repositories { mavenCentral() }
 
 val storage = providers.gradleProperty("service.storage").orNull == "true"
 
+val websocket = providers.gradleProperty("service.websocket").orNull == "true"
+require(!storage || !websocket) { "The WebSocket probe uses the memory fixture" }
+
 kotlin {
     val targets = listOf(macosArm64(), linuxX64(), linuxArm64(), mingwX64())
     targets.forEach { target ->
@@ -16,15 +19,19 @@ kotlin {
         target.compilations.getByName("main").defaultSourceSet.kotlin.srcDir(
             if (storage) "src/storageMain/kotlin" else "src/memoryMain/kotlin"
         )
+        if (websocket) {
+            target.compilations.getByName("main").defaultSourceSet.kotlin.srcDir("src/websocketMain/kotlin")
+        }
         project.dependencies.add("ksp$platform", project.dependencies.project(mapOf("path" to ":neton-ksp")))
         target.binaries.executable {
-            entryPoint = "sample.main"
+            entryPoint = if (websocket) "sample.probe.main" else "sample.main"
             val lib = project(":neton-core").file("build/nativeInterop/${target.name}")
             linkerOpts("-L$lib", "-lenv")
             linkTaskProvider.configure { dependsOn(":neton-core:archivePosixEnv$platform") }
         }
     }
     sourceSets.commonMain.dependencies {
+        if (websocket) implementation(project(":neton-websocket"))
         if (storage) {
             implementation(project(":neton-database"))
             implementation(project(":neton-redis"))

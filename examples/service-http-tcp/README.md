@@ -59,3 +59,14 @@ python3 examples/service-http-tcp/smoke.py examples/service-http-tcp/build/bin/m
 ```
 
 脚本分别占用两个端口验证启动回滚。TCP 写入后清理缓存，HTTP 从数据库读取并填充 Redis。脚本通过独立 Redis 连接核对并删除缓存，再次通过 HTTP 验证回源。并发阶段 HTTP 通过 `GET /stored` 每次读取 SQLite，TCP 经共享 Logic 读取 Redis。全应用最多 8 个业务调用，数据库预算为 1。输出成功数、BUSY、HTTP 503、成功请求延迟和进程 RSS，每轮结束检查两个入口恢复。还原默认入口时去掉两个存储参数重新编译。
+
+## 可选的三协议回环验证
+
+使用内存版本，构建时指定 `-Pservice.websocket=true`。独立入口安装 WebSocket，KSP 把 `/probe/status` 绑定到和 HTTP、TCP 共用的 StatusLogic。默认构建不依赖 WebSocket。以下命令从仓库根目录执行，客户端需要 Python 和 websockets 14.1。
+
+```sh
+./gradlew -Pnetonstream.local=false -Pservice.websocket=true :examples:service-http-tcp:linkReleaseExecutableMacosArm64
+python3 examples/service-http-tcp/mixed.py examples/service-http-tcp/build/bin/macosArm64/releaseExecutable/*.kexe --mixed --seconds 300
+```
+
+Linux x64 换用 `linkReleaseExecutableLinuxX64` 和 `linuxX64`。省略构建属性和 `--mixed` 可复跑双协议对照。每轮输出 JSON，故障恢复、过载和停机阶段另输出文本。负载发生器与服务端同机，数据只用于回归。运行 24 小时可设 `--seconds 86400`，需要另行评估资源趋势。
