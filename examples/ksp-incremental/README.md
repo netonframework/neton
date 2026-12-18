@@ -32,6 +32,10 @@ On macOS arm64, run the cross-module Billing fixture with a fresh evidence direc
 python3 -B tools/ci/openapi_acceptance.py --output /new/absolute/evidence-directory
 ```
 
+Pass `--verify-relocation` to repeat the run with a renamed controller source
+in a temporary directory. The generated manifest must identify the new source,
+while the OpenAPI document, including implicit operation IDs, stays byte-identical.
+
 The gate runs a real loopback server, validates its unchanged OpenAPI 3.2.1
 description with Redocly CLI 2.84.0, and compiles the generated client using
 TypeScript 5.9.3. The client must observe both a valid response and a rejected

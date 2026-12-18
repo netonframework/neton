@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import tempfile
 
 from openapi_bundle import create, digest, verify
 
@@ -13,16 +14,37 @@ from openapi_bundle import create, digest, verify
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--verify-relocation", action="store_true",
+                        help="Rebuild with the same controller under a different source path and filename")
     args = parser.parse_args()
     output = args.output.resolve()
-    output.mkdir(parents=True, exist_ok=False)
     repository = Path(__file__).resolve().parents[2]
+    run_fixture(repository, output)
+    if args.verify_relocation:
+        with tempfile.TemporaryDirectory() as work:
+            source = Path(work) / "moved"
+            source.mkdir()
+            original = repository / "examples/ksp-incremental/billing/src/commonMain/kotlin/Billing.kt"
+            shutil.copyfile(original, source / "RelocatedBilling.kt")
+            moved = output / "relocated"
+            run_fixture(repository, moved, f"-Pgate.billingSources={source}")
+            generated = repository / "examples/ksp-incremental/billing/build/generated/ksp/macosArm64"
+            manifest, = generated.rglob("BillingModuleManifest.kt")
+            if "BillingContractController.create (RelocatedBilling.kt:" not in manifest.read_text():
+                raise RuntimeError("The controller was not regenerated from the relocated source")
+            if (output / "openapi.json").read_bytes() != (moved / "openapi.json").read_bytes():
+                raise RuntimeError("Source relocation changed the OpenAPI document or operation IDs")
+            print("NETON_OPENAPI_RELOCATION_OK")
+
+
+def run_fixture(repository, output, *properties):
+    output.mkdir(parents=True, exist_ok=False)
     env = dict(os.environ, NETON_OPENAPI_EXTERNAL_DIR=str(output),
                NETON_OPENAPI_EXTERNAL_HARNESS=str(Path(__file__).with_name("openapi_external_wire.py").resolve()))
     with (output / "gradle.log").open("w") as log:
         subprocess.run(
-            ["./gradlew", "-Pnetonstream.local=false", "--warning-mode=fail", "--console=plain",
-             ":neton-http:macosArm64Test", "--tests", "*GeneratedOpenApiWireTest*",
+            ["./gradlew", *properties, "-Pnetonstream.local=false", "--warning-mode=fail", "--console=plain",
+             ":neton-http:macosArm64Test", "--rerun", "--tests", "*GeneratedOpenApiWireTest*",
              ":neton-http:writeContractLinkInventory"],
             cwd=repository, env=env, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=600,
         )
