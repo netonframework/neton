@@ -9,6 +9,7 @@ kotlin {
     listOf(macosArm64(), linuxX64(), linuxArm64()).forEach { target ->
         target.binaries.executable {
             entryPoint = "main"
+            freeCompilerArgs += listOf("-Xadd-light-debug=enable")
             if (target.name == "linuxX64") linkerOpts(System.getenv("RUNNER_TEMP") + "/trace.o", "-Wl,--export-dynamic")
             linkerOpts("-L${project(":neton-core").file("build/nativeInterop/${target.name}").absolutePath}", "-lenv")
             linkTaskProvider.configure { dependsOn(":neton-core:archivePosixEnv${target.name.replaceFirstChar { it.uppercase() }}") }
