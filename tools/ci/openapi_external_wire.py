@@ -30,5 +30,20 @@ run("node", "--input-type=module", "-e", """
   assert.deepEqual(response.data, {receipt_id: 'new', count: 1});
   await assert.rejects(() => client[operations[0]]({body: {count: 0}}),
     error => error instanceof client.ApiError && error.status === 400);
+  // A lost response leaves the outcome unknown. A default client must not
+  // silently retry the write or replace a caller's durable submission key.
+  const realFetch = globalThis.fetch;
+  const keys = [];
+  try {
+    globalThis.fetch = async (url, init) => {
+      keys.push(new Headers(init.headers).get('Idempotency-Key'));
+      throw new TypeError('response lost');
+    };
+    await assert.rejects(() => client[operations[0]]({body: {count: 1}},
+      {headers: {'Idempotency-Key': 'billing-original'}}));
+    assert.deepEqual(keys, ['billing-original']);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
   console.log('NETON_OPENAPI_EXTERNAL_CLIENT_OK');
 """)

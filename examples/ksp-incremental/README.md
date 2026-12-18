@@ -40,3 +40,13 @@ the actual test link inputs and executable. Verification requires an independent
 current link inventory and the expected outer bundle digest; the embedded
 inventory is not a trust anchor. This fixture does not replace the Native
 incremental gate above or certify arbitrary production profiles.
+
+### OpenAPI route cache regression
+
+Run `python3 tools/ci/openapi_incremental.py --target macosArm64` (or linuxX64).
+Use an idle checkout. The script creates temporary source, Gradle project cache and
+billing build directories. It requires a FROM-CACHE hit after relocating the sources.
+It compares every GET declaration with the registered path and the count of wire
+metadata providers. Both empty and restored outputs must match a clean build.
+The additional source is written before invoking KSP. This does not simulate a
+second processor producing a new controller within the same compilation.

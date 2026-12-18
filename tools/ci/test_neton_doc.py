@@ -29,7 +29,7 @@ class DocPackagingTest(unittest.TestCase):
     def test_incomplete_coverage_rejected_before_fetch(self):
         with tempfile.TemporaryDirectory() as work:
             source = Path(work) / "source"
-            doc = {"openapi": "3.2.1", "paths": {"/": {"get": {}}}}
+            doc = {"openapi": "3.2.1", "info": {"title": "Test", "version": "1"}, "paths": {"/": {"get": {"operationId": "read", "responses": {"200": {"description": "OK"}}}}}}
             source.write_text(json.dumps(doc) + "\n[]")
             with self.assertRaisesRegex(ValueError, "coverage"):
                 package_doc(source, Path(work))
@@ -37,7 +37,7 @@ class DocPackagingTest(unittest.TestCase):
     def test_windows_pack_uses_resolved_npm_and_checks_archive(self):
         with tempfile.TemporaryDirectory() as work:
             source = Path(work) / "source"
-            source.write_text('{"openapi":"3.2.1","paths":{}}\n[]')
+            source.write_text('{"openapi":"3.2.1","info":{"title":"Test","version":"1"},"paths":{}}\n[]')
             npm = r"C:\Program Files\nodejs\npm.cmd"
 
             def pack(command, cwd, text):
@@ -49,3 +49,30 @@ class DocPackagingTest(unittest.TestCase):
                 "neton_doc.subprocess.check_output", side_effect=pack
             ), self.assertRaisesRegex(ValueError, "digest"):
                 package_doc(source, Path(work))
+
+    def test_directional_diff_ignores_prose_but_keeps_parameter_and_response_changes(self):
+        from copy import deepcopy
+        from neton_doc import changed_surfaces
+        op = {"operationId": "read", "parameters": [{"name": "ref_id", "required": False}],
+              "responses": {"200": {"description": "ok"}}}
+        old = {"paths": {"/read": {"get": op}}}
+        new = deepcopy(old)
+        get = new["paths"]["/read"]["get"]
+        get["responses"]["200"]["description"] = "changed"
+        self.assertEqual(changed_surfaces(old, new), [])
+        get["parameters"][0]["required"] = True
+        get["responses"]["400"] = {"description": "invalid"}
+        self.assertEqual(changed_surfaces(old, new), [
+            {"path": "/read", "method": "GET", "surface": "request"},
+            {"path": "/read", "method": "GET", "surface": "response"},
+        ])
+
+    def test_invalid_reference_rejected_before_packaging(self):
+        with tempfile.TemporaryDirectory() as work:
+            source = Path(work) / "source"
+            doc = {"openapi": "3.2.1", "info": {"title": "Test", "version": "1"}, "paths": {},
+                   "components": {"schemas": {"A": {"$ref": "https://example.org/schema"}}}}
+            source.write_text(json.dumps(doc) + "\n[]")
+            with self.assertRaisesRegex(ValueError, "external"):
+                package_doc(source, Path(work))
+            self.assertFalse((Path(work) / "public").exists())

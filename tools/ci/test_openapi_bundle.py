@@ -52,3 +52,53 @@ class OpenApiBundleTest(unittest.TestCase):
             verify(self.bundle, self.inventory_bytes(), self.sha)
         with self.assertRaisesRegex(ValueError, "document or current resolved"):
             verify(self.bundle, self.inventory_bytes(), digest(self.bundle.read_bytes()))
+
+    def test_interrupted_replace_preserves_previous_generation(self):
+        from unittest.mock import patch
+        with patch("openapi_bundle.os.replace", side_effect=OSError("interrupted")):
+            with self.assertRaisesRegex(OSError, "interrupted"):
+                create(self.bundle, self.document.replace(b"Test", b"Next"), self.inventory_bytes())
+        self.assertEqual(list(self.bundle.parent.iterdir()), [self.bundle])
+        self.assertEqual(verify(self.bundle, self.inventory_bytes(), self.sha), self.document)
+
+    def test_missing_corrupt_and_incomplete_bundle(self):
+        self.bundle.unlink()
+        with self.assertRaises(FileNotFoundError):
+            verify(self.bundle, self.inventory_bytes(), self.sha)
+        self.bundle.write_bytes(b"truncated")
+        with self.assertRaisesRegex(ValueError, "SHA-256"):
+            verify(self.bundle, self.inventory_bytes(), self.sha)
+        with ZipFile(self.bundle, "w") as partial:
+            partial.writestr("openapi.json", self.document)
+        with self.assertRaisesRegex(ValueError, "member set"):
+            verify(self.bundle, self.inventory_bytes(), digest(self.bundle.read_bytes()))
+
+    def test_reject_reselected_target_configuration_and_transitive_library(self):
+        for key, value in (("target", "mingwX64"), ("configuration", "other"),
+                           ("libraries", [{"sha256": "9" * 64}])):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "inventory mismatch"):
+                verify(self.bundle, json.dumps({**self.inventory, key: value}).encode(), self.sha)
+
+    def test_rejected_input_never_replaces_valid_bundle(self):
+        from openapi_bundle import LIMIT
+        base = json.loads(self.document)
+        for bad in (self.document.replace(b"3.2.1", b"3.1.0"),
+                    self.document.replace(b'"paths":{}', b'"paths":{},"paths":{}'),
+                    self.document.replace(b"Test", b"<script>"),
+                    b" " * LIMIT + self.document,
+                    json.dumps({**base, "webhooks": {}}).encode(),
+                    json.dumps({**base, "paths": {"/": {"get": {"callbacks": {}}}}}).encode()):
+            with self.assertRaises(ValueError):
+                create(self.bundle, bad, self.inventory_bytes())
+        self.assertEqual(verify(self.bundle, self.inventory_bytes(), self.sha), self.document)
+
+    def test_local_recursion_is_not_expanded_and_property_names_are_data(self):
+        base = json.loads(self.document)
+        node = {"type": "object", "properties": {"description": {"$ref": "#/components/schemas/Node"}}}
+        base["components"] = {"schemas": {"Node": node}}
+        create(self.bundle, json.dumps(base).encode(), self.inventory_bytes())
+        for invalid in ({"$ref": "https://example.org/a"}, {"$ref": "#/components/schemas/Missing"},
+                        {"$dynamicRef": "#x"}, {"$id": "urn:other"}, {"unknown": True}):
+            node["properties"]["description"] = invalid
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                create(self.bundle, json.dumps(base).encode(), self.inventory_bytes())

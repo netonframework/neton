@@ -7,7 +7,7 @@ import subprocess
 import tarfile
 import tempfile
 
-from openapi_bundle import digest
+from openapi_bundle import LIMIT, digest, parse_document, unique
 
 SCALAR = "1.88.0"
 SHA256 = "89780de007c6cc852d912f8a00be62e6084d8e88a11272b10b2c1020e9ade549"
@@ -56,21 +56,46 @@ def signature(document):
     return digest(json.dumps(shape(document), sort_keys=True, separators=(",", ":")).encode())
 
 
+def changed_surfaces(previous, current):
+    """Report affected wire directions, without assuming all changes break clients."""
+    before, after = shape(previous), shape(current)
+    changes = []
+    if before.get("components", {}) != after.get("components", {}):
+        changes.append({"surface": "components"})
+    for path in sorted(before["paths"].keys() | after["paths"].keys()):
+        old, new = before["paths"].get(path, {}), after["paths"].get(path, {})
+        for method in sorted(old.keys() | new.keys()):
+            route = dict(method=method.upper(), path=path)
+            if method not in old or method not in new:
+                changes.append(dict(route, surface="added" if method in new else "removed"))
+                continue
+            for surface, keys in (("request", ("requestBody", "parameters")),
+                                  ("response", ("responses",)),
+                                  ("security", ("security",)),
+                                  ("operation", ("operationId", "deprecated"))):
+                if any(old[method].get(k) != new[method].get(k) for k in keys):
+                    changes.append(dict(route, surface=surface))
+    return changes
+
+
 def package_doc(source, target, archive=None, baseline=None):
+    if source.stat().st_size > 2 * LIMIT + 4:
+        raise ValueError("export exceeds limit")
     raw, ledger = source.read_bytes().splitlines()
-    document, coverage = json.loads(raw), json.loads(ledger)
-    if document["openapi"] != "3.2.1":
-        raise ValueError("unsupported document")
+    document = parse_document(raw)
+    coverage = json.loads(ledger, object_pairs_hook=unique)
     operations = {(method.upper(), path) for path, item in document["paths"].items() for method in item}
     keys = {(route["method"], route["path"]) for route in coverage}
     exposed = {(route["method"], route["path"]) for route in coverage if not route.get("excluded")}
     if len(keys) != len(coverage) or operations != exposed:
         raise ValueError("inconsistent route coverage")
-    previous = json.loads(baseline.read_bytes()) if baseline else None
+    previous = parse_document(baseline.read_bytes()) if baseline else None
     status = "no-baseline" if previous is None else (
         "unchanged" if signature(previous) == signature(document) else "review-required")
     report = dict(compatibility=status, runtimeSha256=signature(document), openapiSha256=digest(raw),
                   scalar=SCALAR, scalarArchiveSha256=SHA256, coverage=coverage)
+    if previous is not None:
+        report["changes"] = changed_surfaces(previous, document)
     public = target / "public"
     with tempfile.TemporaryDirectory() as work:
         if archive is None:

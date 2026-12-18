@@ -3,6 +3,8 @@
 package neton.doc
 
 import kotlin.test.*
+import kotlinx.serialization.descriptors.buildClassSerialDescriptor
+import kotlinx.serialization.descriptors.element
 import kotlinx.serialization.json.*
 import neton.core.component.NetonContext
 import neton.core.http.*
@@ -19,12 +21,13 @@ class DocTest {
     private fun module(
         path: String = "/orders", docs: ControllerDocumentation = empty,
         params: List<ControllerWireParameter> = emptyList(), group: String? = null,
+        wire: ControllerWire = ControllerWire(params, null, null, null, null, null),
     ) = object : ModuleInitializer, ContractRouteContributor {
         override val moduleId = path
         override fun initialize(ctx: NetonContext) = error("must not start")
         override fun registerContractRoutes(engine: RequestEngine) {
             val handler = object : RouteHandler, ControllerWireV2 {
-                override fun wireMetadata() = ControllerWire(params, null, null, null, null, null)
+                override fun wireMetadata() = wire
                 override fun documentation() = docs
                 override suspend fun invoke(context: HttpContext, args: HandlerArgs) = error("must not execute")
             }
@@ -65,6 +68,64 @@ class DocTest {
         assertFails { exportDoc(listOf(module()), profile.copy(securityEnabled = true)) { title = "A"; version = "1" } }
         assertFails { exportDoc(listOf(module()), profile) {} }
         assertFails { export(module(docs = empty.copy(description = "<script>alert(1)</script>"))) }
+    }
+
+    @Test fun emptyAndFullyExcludedHaveDifferentCoverage() {
+        val emptyExport = export()
+        val hidden = export(module(docs = empty.copy(hidden = "operational")))
+        assertEquals(emptyExport.document, hidden.document)
+        assertTrue(emptyExport.coverage.isEmpty())
+        assertEquals(JsonPrimitive("operational"), hidden.coverage.single().jsonObject["excluded"])
+        assertFalse(hidden.document.toString().contains("operational"))
+    }
+
+    @Test fun registryRejectsMissingMetadataDuplicateIdsAndMountedConflicts() {
+        val missing = object : ModuleInitializer {
+            override val moduleId = "missing"
+            override fun initialize(ctx: NetonContext) = error("must not start")
+        }
+        assertContains(assertFails { export(missing) }.message.orEmpty(), "NETON_OPENAPI_MODULE_METADATA")
+        assertContains(assertFails { export(module(), module()) }.message.orEmpty(), "NETON_OPENAPI_MODULE_DUPLICATE")
+        assertFailsWith<IllegalArgumentException> {
+            export(module("/orders/{id}", group = "shop"), module("/v1/orders/{other}"))
+        }
+    }
+
+    @Test fun stableIdsSurviveDocumentationChangesAndModuleReordering() {
+        val first = export(module("/a"), module("/b"))
+        val reordered = export(module("/b"), module("/a"))
+        assertEquals(first.document.toString(), reordered.document.toString())
+        val edit = export(module("/a", empty.copy(summary = "新说明")), module("/b"))
+        fun operation(doc: DocExport) = doc.document.getValue("paths").jsonObject
+            .getValue("/a").jsonObject.getValue("get").jsonObject
+        assertEquals(operation(first).getValue("operationId"), operation(edit).getValue("operationId"))
+        assertEquals(JsonPrimitive("新说明"), operation(edit)["summary"])
+    }
+
+    @Test fun validatorConstraintsDoNotLeakAcrossUsesOfTheSameDescriptor() {
+        val descriptor = buildClassSerialDescriptor("Invoice") {
+            element<Int>("count")
+            element<String?>("note", isOptional = true)
+        }
+        val plain = ControllerWire(emptyList(), descriptor, null, null, descriptor, null)
+        val checked = plain.copy(requestValidator = "positive",
+            requestBounds = listOf(ControllerWireBound("count", true, 1L)))
+        val routes = export(module("/plain", wire = plain), module("/checked", wire = checked))
+            .document.getValue("paths").jsonObject
+        fun JsonObject.field(name: String) = getValue(name).jsonObject
+        fun JsonObject.schema() = field("content").field("application/json").field("schema")
+        for (path in listOf("/plain", "/checked")) {
+            val get = routes.field(path).field("get")
+            val request = get.field("requestBody").schema()
+            val response = get.field("responses").field("200").schema().field("properties").field("data")
+            fun JsonObject.minimum() = field("properties").field("count").getValue("minimum").jsonPrimitive.int
+            assertEquals(if (path == "/checked") 1 else Int.MIN_VALUE, request.minimum())
+            assertEquals(Int.MIN_VALUE, response.minimum())
+            assertFalse(JsonPrimitive("note") in request.getValue("required").jsonArray)
+            assertTrue(JsonPrimitive("note") in response.getValue("required").jsonArray)
+        }
+        assertContains(assertFails { export(module(wire = checked.copy(requestBounds = null))) }
+            .message.orEmpty(), "NETON_OPENAPI_VALIDATOR")
     }
 
     @Test fun collectionsAndUnknownDefaults() {

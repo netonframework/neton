@@ -4,13 +4,133 @@ import argparse
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import tempfile
 from zipfile import ZIP_STORED, ZipFile, ZipInfo
 
 
 MEMBERS = ("binding.json", "openapi.json")
+
 LIMIT = 16 * 1024 * 1024
+UNSAFE = re.compile(r"<[/!a-zA-Z]|\]\s*[(\[]|javascript:|data:text/html", re.I)
+METHODS = "get put post delete options head patch trace"
+SCHEMA = ("$ref type format title description properties required additionalProperties items "
+          "minimum maximum minLength maxLength minItems maxItems pattern enum const default "
+          "example deprecated x-enum-descriptions oneOf anyOf allOf")
+
+
+def unique(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON member")
+        result[key] = value
+    return result
+
+
+def invalid_number(_):
+    raise ValueError("non-finite JSON number")
+
+
+def fields(obj, allowed):
+    if not isinstance(obj, dict) or obj.keys() - set(allowed.split()):
+        raise ValueError("unsupported OpenAPI structure")
+    for key in ("title", "description", "summary", "example"):
+        text = obj.get(key)
+        if isinstance(text, str) and UNSAFE.search(text):
+            raise ValueError("unsafe documentation text")
+
+
+def mapping(node):
+    if not isinstance(node, dict):
+        raise ValueError("expected object")
+    return node
+
+
+def sequence(node):
+    if not isinstance(node, list):
+        raise ValueError("expected array")
+    return node
+
+
+def parse_document(raw):
+    if len(raw) > LIMIT:
+        raise ValueError("OpenAPI document exceeds limit")
+    try:
+        doc = json.loads(raw.decode("utf-8"), object_pairs_hook=unique, parse_constant=invalid_number)
+        validate(doc)
+    except (KeyError, RecursionError, TypeError) as exc:
+        raise ValueError("malformed OpenAPI document") from exc
+    return doc
+
+
+def validate(doc):
+    fields(doc, "openapi info tags paths components")
+    if doc["openapi"] != "3.2.1":
+        raise ValueError("expected the original OpenAPI 3.2.1 document")
+    fields(doc["info"], "title version description")
+    for key in ("title", "version"):
+        if not isinstance(doc["info"][key], str) or not doc["info"][key].strip():
+            raise ValueError("missing document info")
+    for tag in sequence(doc.get("tags", [])):
+        fields(tag, "name description")
+    components = doc.get("components", {})
+    fields(components, "schemas securitySchemes")
+    schemas = mapping(components.get("schemas", {}))
+    schemes = mapping(components.get("securitySchemes", {}))
+    for scheme in schemes.values():
+        fields(scheme, "type description scheme bearerFormat name in")
+        if scheme["type"] not in ("http", "apiKey"):
+            raise ValueError("unsupported security scheme")
+
+    def schema(value):
+        fields(value, SCHEMA)
+        if "$ref" in value:
+            ref = value["$ref"]
+            if not isinstance(ref, str) or not ref.startswith("#/components/schemas/") or ref.removeprefix("#/components/schemas/") not in schemas:
+                raise ValueError("unresolved or external schema reference")
+        for child in mapping(value.get("properties", {})).values():
+            schema(child)
+        for key in ("items", "additionalProperties"):
+            if key in value and not isinstance(value[key], bool):
+                schema(value[key])
+        for key in ("oneOf", "anyOf", "allOf"):
+            for child in sequence(value.get(key, [])):
+                schema(child)
+
+    def content(body):
+        for media in mapping(body.get("content", {})).values():
+            fields(media, "schema")
+            schema(media["schema"])
+
+    for value in schemas.values():
+        schema(value)
+    ids = set()
+    for path, item in mapping(doc["paths"]).items():
+        if not path.startswith("/"):
+            raise ValueError("invalid OpenAPI path")
+        fields(item, METHODS)
+        for op in item.values():
+            fields(op, "operationId summary description deprecated tags parameters requestBody responses security")
+            identifier = op["operationId"]
+            if not isinstance(identifier, str) or not identifier.strip() or identifier in ids:
+                raise ValueError("invalid or duplicate operationId")
+            ids.add(identifier)
+            for requirement in sequence(op.get("security", [])):
+                if mapping(requirement).keys() - schemes.keys():
+                    raise ValueError("unknown security scheme")
+            for parameter in sequence(op.get("parameters", [])):
+                fields(parameter, "name in required description style explode schema")
+                schema(parameter["schema"])
+            if "requestBody" in op:
+                fields(op["requestBody"], "required content description")
+                content(op["requestBody"])
+            if not op["responses"]:
+                raise ValueError("empty responses")
+            for response in mapping(op["responses"]).values():
+                fields(response, "description content")
+                content(response)
 
 
 def digest(value):
@@ -18,8 +138,7 @@ def digest(value):
 
 
 def binding(document, inventory):
-    if json.loads(document).get("openapi") != "3.2.1":
-        raise ValueError("expected the original OpenAPI 3.2.1 document")
+    parse_document(document)
     resolved = json.loads(inventory)
     if (resolved.get("version") != 2 or not resolved.get("configuration")
             or not resolved.get("components") or not resolved.get("libraries")

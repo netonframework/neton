@@ -130,6 +130,30 @@ class MountedRoutesContractTest {
     }
 
     @Test
+    fun alternativeCredentialsAndAnonymousFallbackKeepTheirGrouping() {
+        val apiKey = buildJsonObject { put("type", "apiKey"); put("in", "header"); put("name", "X-Key") }
+        val cookie = buildJsonObject { put("type", "apiKey"); put("in", "cookie"); put("name", "sid") }
+        val bearer = buildJsonObject { put("type", "http"); put("scheme", "bearer") }
+        val schemes = mapOf("key" to apiKey, "session" to cookie, "token" to bearer)
+        val required = listOf(
+            buildJsonObject { put("key", JsonArray(emptyList())); put("session", JsonArray(emptyList())) },
+            buildJsonObject { put("token", JsonArray(emptyList())) },
+        )
+        for (requiresAuth in listOf(true, false)) {
+            val route = route("/item", "Item").copy(requireAuth = requiresAuth)
+            val mounted = mountRoutes(listOf(route), emptySet(), emptyMap())
+            val operation = OpenApiOperation(mounted.single().endpoint, "item", emptyList(),
+                mapOf(204 to OpenApiResponse("No content")),
+                securityAlternatives = listOf(mapOf("key" to emptyList(), "session" to emptyList()), mapOf("token" to emptyList())))
+            val document = renderOpenApiDocument("Items", "1", mounted, emptyMap(), listOf(operation), emptyMap(), schemes)
+            val get = document.field("paths").field("/item").field("get")
+            val expected = if (requiresAuth) required else listOf(buildJsonObject {}) + required
+            assertEquals(JsonArray(expected), get["security"])
+            assertEquals(false, "parameters" in get)
+        }
+    }
+
+    @Test
     fun localRecursiveSchemaIsPreservedWithoutResolvingExternalReferences() {
         val local = buildJsonObject { put("\$ref", "#/components/schemas/Node") }
         val node = buildJsonObject {

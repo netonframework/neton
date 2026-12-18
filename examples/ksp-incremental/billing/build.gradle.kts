@@ -6,6 +6,11 @@ plugins {
 
 repositories { mavenCentral() }
 
+// Keep the route-cache acceptance run separate from the HTTP wire fixture.
+providers.gradleProperty("gate.contractOutput").orNull?.let {
+    layout.buildDirectory.set(file(it))
+}
+
 val gateTarget = providers.gradleProperty("gate.target").getOrElse("macosArm64")
 val capital = gateTarget.replaceFirstChar { it.uppercase() }
 kotlin {
