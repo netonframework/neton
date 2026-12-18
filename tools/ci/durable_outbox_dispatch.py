@@ -532,6 +532,23 @@ def recover_saturated_outage(binary, *, skew=False, outage_seconds=60):
         expect(receiver_proc.poll(), None)
         expect(peak, 2)
         expect(len(wires), 25)
+        if skew:
+            # Exercise both resumed response paths against the original committed identities.
+            receipts = json.loads(sql("SELECT json_object_agg(message_id, receipt_id) FROM nd_outbox;"))
+
+            def verify_receipt(raw):
+                identity = json.loads(raw)["identity"]
+                for operation in ("lookup", "receive"):
+                    status, body = request(receiver, "/outbox/" + operation, raw, auth)
+                    expect(status, 200)
+                    reply = json.loads(body)
+                    expect(reply["identity"], identity)
+                    expect(reply["receiptId"], receipts[identity["messageId"]])
+                    expect(reply["state"], "SUCCEEDED")
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                list(pool.map(verify_receipt, wires.values()))
+            expect(receiver_proc.poll(), None)
         expect(recv_sql("SELECT balance,applies FROM ledger;"), "75|25")
         expect(sql("SELECT count(*) FROM fixture_retry_turn WHERE kind='CLAIM' AND observed<planned;"), "0")
         expect(sql("""SELECT count(*) FROM fixture_retry_turn WHERE kind='RETRY' AND attempt=1

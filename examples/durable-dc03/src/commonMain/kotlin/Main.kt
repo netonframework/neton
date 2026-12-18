@@ -330,7 +330,8 @@ fun main(args: Array<String>) {
         if (childProbe == phase && fetchAll("SELECT nextval('child_seen') FROM fixture_child").isNotEmpty())
             leavePendingBridgeChild()
     }
-    // Capture one codec for both sides of the suspending Inbox operation.
+    // Keep the codec in the route closure across database suspensions. On Linux Native
+    // Release the Outbox receipt path crashed reading Json.Default.serializersModule.
     val inboxJson = Json {}
     val async = if (role == "receiver" && getEnv("DC03_ASYNC_INBOX") == "1") {
         val sink = if (resultQueue != null) {
@@ -542,7 +543,7 @@ fun main(args: Array<String>) {
                         ctx.response.status = HttpStatus.UNAUTHORIZED
                         ctx.response.text("unauthorized")
                     } else try {
-                        val event = Json.decodeFromString<OutboxEvent>(ctx.request.text())
+                        val event = inboxJson.decodeFromString<OutboxEvent>(ctx.request.text())
                         val id = event.identity
                         require(id.namespace == "dc03" && id.tenant == "local" && id.source == "orders" && id.target == env("TARGET"))
                         require(event.destination == "notifications" && event.operationType == "order-created" &&
@@ -553,7 +554,7 @@ fun main(args: Array<String>) {
                         if (receipt == null) {
                             ctx.response.status = HttpStatus.NOT_FOUND
                             ctx.response.text("UNKNOWN")
-                        } else ctx.response.text(Json.encodeToString(receipt), "application/json")
+                        } else ctx.response.text(inboxJson.encodeToString(receipt), "application/json")
                     } catch (_: InboxUnavailable) {
                         ctx.response.status = HttpStatus.SERVICE_UNAVAILABLE
                         ctx.response.text("UNKNOWN")
