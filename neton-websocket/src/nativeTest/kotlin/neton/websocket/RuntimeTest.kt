@@ -208,7 +208,7 @@ class RuntimeTest {
     @Test fun saturatedSenderIsWokenByClose() = runReactor {
         withTimeout(3000) {
             val engine = Engine(currentCoroutineContext()[ContinuationInterceptor] as CoroutineDispatcher).apply { writeGate = CompletableDeferred() }
-            val runtime = WebSocketRuntime(config().apply { queueCapacity = 1 }, provider)
+            val runtime = WebSocketRuntime(config().apply { queueCapacity = 1; maxSuspendedSends = 1 }, provider)
             val session = ManagedWebSocketSession(runtime, engine, handshake)
             val first = CompletableDeferred<Unit>()
             val failed = CompletableDeferred<Boolean>()
@@ -219,9 +219,16 @@ class RuntimeTest {
                 awaitCancellation()
             } }
             first.await()
+            while (runtime.pendingCount.usage != 1L) yield()
+            assertEquals(3L, runtime.buffered.usage)
+            assertEquals(3L, runtime.pendingBytes.usage)
+            assertIs<WebSocketCapacityException>(runCatching { session.send("overflow") }.exceptionOrNull())
+            assertEquals(1L, runtime.pendingCount.usage)
+            assertEquals(3L, runtime.pendingBytes.usage)
             session.close(1001)
             assertTrue(failed.await())
             job.join()
+            assertEquals(0L, runtime.pendingCount.usage)
             assertEquals(0L, runtime.buffered.usage)
             assertEquals(0L, runtime.pendingBytes.usage)
         }

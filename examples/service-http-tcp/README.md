@@ -70,3 +70,9 @@ python3 examples/service-http-tcp/mixed.py examples/service-http-tcp/build/bin/m
 ```
 
 Linux x64 换用 `linkReleaseExecutableLinuxX64` 和 `linuxX64`。省略构建属性和 `--mixed` 可复跑双协议对照。每轮输出 JSON，故障恢复、过载和停机阶段另输出文本。负载发生器与服务端同机，数据只用于回归。运行 24 小时可设 `--seconds 86400`，需要另行评估资源趋势。
+
+### RC-09 慢读端
+
+仅带 WebSocket 的示例识别 `SLOW` 与 `PROGRESS`。前者独占一个探针，最多尝试 4096 个 8 KiB 二进制帧。后者从独立连接读取已提交帧数，空闲时为 -1。不要在业务端点开放这两个测试指令。
+
+`mixed.py --mixed` 在握手后停止读取，以发送进度停滞确认压力生效。四轮各执行 HTTP、TCP、WebSocket 各 250 次，检查进度仍停滞和 RSS 增量不超过 32 MiB。断开后 5 秒内须释放探针，再验恢复、BUSY、停机与端口复用。RSS 阈值仅用于本样本，精确队列预算由 RuntimeTest.saturatedSenderIsWokenByClose 单独验证。

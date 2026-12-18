@@ -1,5 +1,6 @@
 """Loopback release probe. Use --mixed with -Pservice.websocket=true and websockets 14.1."""
 import argparse
+import base64
 import hashlib
 import http.client
 import json
@@ -87,6 +88,53 @@ def sample(web, tcp, protocols, count):
         return dict(zip(protocols, pool.map(worker, protocols)))
 
 
+def pressure(web, tcp, protocols, pid):
+    # No background reader on this connection. A small TCP window forces a blocked write.
+    with websocket(web) as monitor:
+        def progress():
+            monitor.send("PROGRESS")
+            return int(monitor.recv(timeout=2))
+
+        before = resources(pid)
+        with socket.socket() as slow:
+            slow.settimeout(3)
+            slow.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            slow.connect(web)
+            key = base64.b64encode(os.urandom(16)).decode()
+            slow.sendall((f"GET /probe/status HTTP/1.1\r\nHost: {web[0]}:{web[1]}\r\n"
+                          "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
+                          f"Sec-WebSocket-Key: {key}\r\n\r\n").encode())
+            with slow.makefile("rb") as stream:
+                check(stream.readline().startswith(b"HTTP/1.1 101 "), "upgrade failed")
+                while True:
+                    line = stream.readline()
+                    check(line, "truncated upgrade")
+                    if line == b"\r\n":
+                        break
+            mask = os.urandom(4)
+            slow.sendall(b"\x81\x84" + mask + bytes(a ^ b for a, b in zip(mask, b"SLOW")))
+            deadline = time.monotonic() + 4
+            sent = progress()
+            while time.monotonic() < deadline:
+                time.sleep(.25)
+                current = progress()
+                if 0 < current == sent < 4096:
+                    break
+                sent = current
+            else:
+                raise TimeoutError(f"no blocked sender, progress={sent}")
+            for _ in range(4):
+                sample(web, tcp, protocols, 250)
+                time.sleep(.5)
+                check(progress() == sent, "sender did not stay blocked")
+                check(resources(pid)["rss_kib"] <= before["rss_kib"] + 32768, "pressure RSS")
+        deadline = time.monotonic() + 5
+        while progress() != -1:
+            check(time.monotonic() < deadline, "blocked sender leaked")
+            time.sleep(.05)
+        print("pressure PASS", sent, "frames before blocking")
+
+
 def probe(binary, cwd, mixed, seconds):
     tcp, web = configure(cwd)
     print(json.dumps(dict(platform=platform.platform(), size=binary.stat().st_size,
@@ -120,11 +168,7 @@ def probe(binary, cwd, mixed, seconds):
                     break
                 time.sleep(min(1, seconds - elapsed))
             if mixed:
-                with websocket(web) as slow:
-                    for _ in range(64):
-                        slow.send("GET")
-                    print("unread", sample(web, tcp, protocols, 250))
-                    slow.socket.shutdown(socket.SHUT_RDWR)
+                pressure(web, tcp, protocols, process.pid)
                 with socket.create_connection(tcp, timeout=3) as partial:
                     partial.sendall(b"\x00")
                 print("recovered", sample(web, tcp, protocols, 250))

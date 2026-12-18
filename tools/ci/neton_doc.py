@@ -2,6 +2,7 @@
 import argparse
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import tarfile
 import tempfile
@@ -73,7 +74,10 @@ def package_doc(source, target, archive=None, baseline=None):
     public = target / "public"
     with tempfile.TemporaryDirectory() as work:
         if archive is None:
-            name = subprocess.check_output(["npm", "pack", "--silent", "--ignore-scripts",
+            npm = shutil.which("npm")
+            if not npm:
+                raise FileNotFoundError("npm is required unless --archive is provided")
+            name = subprocess.check_output([npm, "pack", "--silent", "--ignore-scripts",
                                             "@scalar/api-reference@" + SCALAR], cwd=work, text=True).strip()
             archive = Path(work) / name
         assets(public / "doc-assets", archive)
