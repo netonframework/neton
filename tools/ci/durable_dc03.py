@@ -316,7 +316,9 @@ def start(stack, binary, role, uri, token, relay_port=None, target="ledger", sag
                 tail = source.read().decode(errors="replace")
             addresses = re.findall(r"^TRACE (0x[0-9a-f]+) (0x[0-9a-f]+)$", tail, re.M)
             if addresses:
-                names = subprocess.check_output(["addr2line", "-f", "-e", binary, *[a for pair in addresses for a in pair]], text=True)
+                pc = int(addresses[2][0],16)
+                print("::notice::PC", subprocess.check_output(["objdump","-d",f"--start-address={pc-96}", f"--stop-address={pc+48}",binary],text=True).replace("\n","|")[-2400:],flush=True)
+                names = subprocess.check_output(["addr2line", "-f", "-e", binary, *[pair[0] for pair in addresses]], text=True)
                 print("::notice::DC11 trace", [n[:175] for n in names.splitlines()[::2] if n != "??"][:40], flush=True)
                 print("::notice::frames", addresses[:30], flush=True)
             errors = re.findall(r"\b[\w.]+(?:Error|Exception)\b", tail)

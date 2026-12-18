@@ -41,6 +41,9 @@ jobs:
             :examples:durable-dc03:linkReleaseExecutableLinuxX64
       - run: |
           echo "::notice::$(file examples/durable-dc03/build/bin/linuxX64/releaseExecutable/durable-dc03.kexe)"
+          binary=examples/durable-dc03/build/bin/linuxX64/releaseExecutable/durable-dc03.kexe
+          echo "::notice::symbol $(addr2line -fe "$binary" 0xf088d0 | xargs)"
+          echo "::notice::instruction $(objdump -d --start-address=0xf08870 --stop-address=0xf08910 "$binary" | tail -35 | tr '\n' '|')"
           for i in 1 2 3; do
             python3 -Bu tools/ci/durable_outbox_dispatch.py examples/durable-dc03/build/bin/linuxX64/releaseExecutable/durable-dc03.kexe --clock-jumps-only > "$RUNNER_TEMP/probe$i" 2>&1 &
             pids[$i]=$!
