@@ -3,6 +3,10 @@
 package neton.doc
 
 import kotlin.test.*
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.builtins.serializer
+import neton.routing.getJson
+import neton.routing.get
 import kotlinx.serialization.descriptors.buildClassSerialDescriptor
 import kotlinx.serialization.descriptors.element
 import kotlinx.serialization.json.*
@@ -128,6 +132,21 @@ class DocTest {
             .message.orEmpty(), "NETON_OPENAPI_VALIDATOR")
     }
 
+    @Test fun typedGetSharesControllerSchemaAndDynamicRoutesReportGaps() {
+        val codec = ListSerializer(Long.serializer())
+        fun dsl(dynamic: Boolean) = object : ModuleInitializer, ContractRouteContributor {
+            override val moduleId = "shop"
+            override fun initialize(ctx: NetonContext) = error("must not start")
+            override fun registerContractRoutes(engine: RequestEngine) {
+                if (dynamic) engine.get("/orders") { error("must not execute") }
+                else engine.getJson("/orders", codec) { error("must not execute") }
+            }
+        }
+        val controller = module(wire = ControllerWire(emptyList(), null, null, null, codec.descriptor, null))
+        assertEquals(export(controller).document, export(dsl(false)).document)
+        assertContains(assertFails { export(dsl(true)) }.message.orEmpty(), "NETON_OPENAPI_METADATA")
+    }
+
     @Test fun collectionsAndUnknownDefaults() {
         val param = ControllerWireParameter("QUERY", "ids", "kotlin.collections.List", false, false)
         val docs = empty.copy(parameters = listOf(WireParameterInfo(WireFieldInfo("Orders", ""), "kotlin.Int", null)))
@@ -136,6 +155,9 @@ class DocTest {
             .jsonObject.getValue("parameters").jsonArray.single().jsonObject
         assertEquals(JsonPrimitive(true), query["explode"])
         assertEquals(JsonPrimitive("array"), query.getValue("schema").jsonObject["type"])
+        val items = query.getValue("schema").jsonObject.getValue("items").jsonObject
+        assertEquals(Int.MIN_VALUE, items.getValue("minimum").jsonPrimitive.int)
+        assertEquals(Int.MAX_VALUE, items.getValue("maximum").jsonPrimitive.int)
         assertFails { export(module(docs = docs, params = listOf(param.copy(hasDefault = true)))) }
     }
 }

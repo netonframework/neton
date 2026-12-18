@@ -4,6 +4,8 @@ import com.google.devtools.ksp.processing.*
 import com.google.devtools.ksp.symbol.*
 import neton.ksp.keys.KeySourceResolver
 import java.io.OutputStreamWriter
+import java.io.ByteArrayOutputStream
+import com.google.devtools.ksp.validate
 
 class ControllerProcessor(
     private val codeGenerator: CodeGenerator,
@@ -21,24 +23,47 @@ class ControllerProcessor(
 
     private lateinit var resolver: Resolver
 
+    private val operationOrigins = mutableMapOf<String, String>()
+    private val names = linkedSetOf<String>()
+    private var pending = emptyList<String>()
+    private var publish: (() -> Unit)? = null
+
     override fun process(resolver: Resolver): List<KSAnnotated> {
         this.resolver = resolver
-        // 使用字符串名称查找注解，不依赖具体类
-        val symbols = resolver.getSymbolsWithAnnotation(controllerAnnotationName)
-        val controllers = symbols.filterIsInstance<KSClassDeclaration>().toList()
-
-        reportWeavableAnnotationsOutsideControllers(resolver, controllers)
-
-        if (controllers.isNotEmpty()) {
-            logger.info("Found ${controllers.size} controllers to process")
-            generateInitializer(controllers)
-        } else {
-            logger.info("No controllers found with @Controller annotation")
+        val discovered = resolver.getSymbolsWithAnnotation(controllerAnnotationName)
+            .filterIsInstance<KSClassDeclaration>().toList()
+        reportWeavableAnnotationsOutsideControllers(resolver, discovered)
+        if (discovered.isEmpty() && pending.isEmpty()) return emptyList()
+        discovered.forEach { controller ->
+            controller.qualifiedName?.asString()?.let(names::add)
+                ?: logger.error("NETON_CONTROLLER_NAME: expected a qualified name", controller)
         }
-
-        return emptyList()
+        // KSP symbols belong to one round. Resolve the entire inventory in this round.
+        val controllers = names.map { name ->
+            checkNotNull(resolver.getClassDeclarationByName(resolver.getKSNameFromString(name))) { name }
+        }
+        val deferred = controllers.filterNot { it.validate(apiFeatures = apiFeatures) }
+        pending = deferred.map { it.qualifiedName!!.asString() }
+        publish = null
+        if (deferred.isEmpty() && controllers.isNotEmpty()) {
+            moduleId?.let(ModuleFragmentSink::resetRoutes)
+            operationOrigins.clear()
+            generateInitializer(controllers)
+        }
+        return deferred
     }
 
+    override fun finish() {
+        if (pending.isNotEmpty()) {
+            logger.error("NETON_CONTROLLER_UNRESOLVED: " + pending.joinToString())
+            moduleId?.let(ModuleFragmentSink::clear)
+        } else publish?.invoke()
+    }
+
+    override fun onError() {
+        publish = null
+        moduleId?.let(ModuleFragmentSink::clear)
+    }
 
     /**
      * @Lock / @Cacheable 这类注解只在 @Controller 的**路由方法**上织入——织入点就是生成的
@@ -104,11 +129,11 @@ class ControllerProcessor(
             )
         }
 
-        val file = codeGenerator.createNewFile(
-            dependencies = Dependencies(true, *controllers.mapNotNull { it.containingFile }.toTypedArray()),
-            packageName = generatedPkg,
-            fileName = generatedClassName
-        )
+        val file = ByteArrayOutputStream()
+        publish = {
+            codeGenerator.createNewFile(Dependencies.ALL_FILES, generatedPkg, generatedClassName)
+                .use { file.writeTo(it) }
+        }
 
         OutputStreamWriter(file).use { writer ->
                 writer.write(
@@ -467,6 +492,19 @@ ${
         val permissionAnn = methodPermissions.firstOrNull()
             ?: classPermissions.firstOrNull()
         val permission = permissionAnn?.arguments?.firstOrNull()?.value as? String
+        if (contractMetadata) {
+            val origin = sourceOrigin(function, "$controllerName.$methodName")
+            val id = function.explicitOperationId()
+            if (id.isNotEmpty()) {
+                val previous = operationOrigins.putIfAbsent(id, origin)
+                if (previous != null) {
+                    logger.error("NETON_DOC_DUPLICATE_ID: $id at $previous and $origin", function)
+                }
+            }
+            if (allowAnonymous && (requireAuth || freshAuth || permission != null)) {
+                logger.error("NETON_DOC_SECURITY: anonymous and protected route at $origin", function)
+            }
+        }
         val routeGroup = routeGroupFromPackage(controller)
         moduleId?.let { id ->
             ModuleFragmentSink.addRoute(id, ManifestRoute(

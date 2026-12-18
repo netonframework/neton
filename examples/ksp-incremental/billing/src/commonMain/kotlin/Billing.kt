@@ -20,6 +20,9 @@ data class ReceiptInput(@Min(1) val count: Int)
 
 @Controller("/billing")
 class BillingContractController {
+    @Get("/")
+    fun latest(): ReceiptView = ReceiptView("latest")
+
     @Get("/{id}")
     fun receipt(id: String): ReceiptView = ReceiptView(id)
 

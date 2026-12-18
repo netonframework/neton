@@ -17,6 +17,10 @@ import neton.core.module.ContractRouteContributor
 import neton.core.module.ModuleInitializer
 import neton.http.adapter.OpenApiProfile
 import neton.http.adapter.assembleOpenApi
+import neton.http.adapter.assembleOpenApiRoutes
+import neton.http.adapter.contractRoutes
+import neton.routing.getJson
+import fixture.billing.ReceiptView
 import neton.module.billing.generated.BillingModuleManifest
 import platform.posix.fclose
 import platform.posix.fopen
@@ -27,6 +31,40 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 
 class GeneratedOpenApiWireTest {
+    @Test
+    fun generatedAndTypedGetShareContractAndResponse() = runBlocking {
+        val profile = OpenApiProfile(ConfiguredRouteGroups(emptySet()), RouteGroupMounts(emptyMap()),
+            RouteGroupSecurityConfigs(emptyMap()), securityEnabled = false)
+        val typed = mutableListOf<RouteDefinition>()
+        val engine = object : RequestEngine {
+            override fun registerRoute(route: RouteDefinition) { typed += route }
+            override fun getRoutes() = typed.toList()
+        }
+        engine.getJson("/billing", ReceiptView.serializer()) { ReceiptView("latest") }
+        val generated = contractRoutes(listOf(BillingModuleManifest)).filter {
+            it.pattern.trimEnd('/') == "/billing" && it.method == neton.core.http.HttpMethod.GET
+        }
+        assertEquals(1, generated.size)
+        assertEquals(assembleOpenApiRoutes("Billing", "1", generated, profile),
+            assembleOpenApiRoutes("Billing", "1", typed, profile))
+        val server = startServer(typed)
+        try {
+            val client = RawClient(server.port)
+            try {
+                client.send("GET /billing HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                val response = client.readResponse()
+                assertEquals(200, response.status)
+                val data = Json.parseToJsonElement(response.text).jsonObject.field("data")
+                assertEquals(JsonPrimitive("latest"), data["receipt_id"])
+                assertEquals(JsonPrimitive(0), data["count"])
+            } finally {
+                client.close()
+            }
+        } finally {
+            server.stop()
+        }
+    }
+
     @Test
     fun generatedCrossModuleContractAgreesWithTheLiveRequestValidatorAndCodec() = runBlocking {
         val registered = mutableListOf<RouteDefinition>()

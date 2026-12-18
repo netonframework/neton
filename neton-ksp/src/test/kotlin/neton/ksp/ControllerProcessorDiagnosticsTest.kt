@@ -1,5 +1,7 @@
 package neton.ksp
 
+import com.google.devtools.ksp.processing.*
+import com.google.devtools.ksp.symbol.KSAnnotated
 import com.tschuchort.compiletesting.JvmCompilationResult
 import com.tschuchort.compiletesting.KotlinCompilation
 import com.tschuchort.compiletesting.SourceFile
@@ -87,6 +89,9 @@ class ControllerProcessorDiagnosticsTest {
         annotation class Controller(val value: String = "")
         annotation class Get(val value: String = "")
         annotation class Post(val value: String = "")
+        annotation class Module(val id: String)
+        annotation class AllowAnonymous
+        annotation class RequireAuth
         annotation class Body
         annotation class PathVariable(val value: String = "")
         annotation class QueryParam(val value: String = "")
@@ -115,7 +120,7 @@ class ControllerProcessorDiagnosticsTest {
 
     private class Compiled(val result: JvmCompilationResult, val generatedSource: String)
 
-    private fun compile(body: String): Compiled {
+    private fun compile(body: String, late: Boolean = false): Compiled {
         val fixture = SourceFile.kotlin(
             "Fixture.kt",
             """
@@ -134,6 +139,7 @@ class ControllerProcessorDiagnosticsTest {
             data class Payload(val q: String)
             data class Reply(val v: String)
 
+            ${if (late) "@neton.core.annotations.Module(\"fixture\") object Anchor" else ""}
             @Controller("/fixture")
             class FixtureController {
             $body
@@ -142,6 +148,8 @@ class ControllerProcessorDiagnosticsTest {
         )
         val compilation = KotlinCompilation().apply {
             sources = listOf(httpAnnotations, cacheAnnotations, lockAnnotation, websocketApi,
+                SourceFile.kotlin("Serializable.kt", "package kotlinx.serialization; annotation class Serializable"),
+                SourceFile.kotlin("Docs.kt", "package neton.doc.annotations; annotation class ApiOperation(val id: String)"),
                 SourceFile.kotlin("ForeignAnnotations.kt", """
                     package foreign
                     annotation class Get(val value: String)
@@ -158,6 +166,28 @@ class ControllerProcessorDiagnosticsTest {
             messageOutputStream = java.io.OutputStream.nullOutputStream()
             configureKsp {
                 symbolProcessorProviders += ControllerProcessorProvider()
+                if (late) {
+                    processorOptions["neton.moduleId"] = "fixture"
+                    processorOptions["neton.contractMetadata"] = "true"
+                    symbolProcessorProviders += ModuleInitializerProcessorProvider()
+                    symbolProcessorProviders += object : SymbolProcessorProvider {
+                        override fun create(environment: SymbolProcessorEnvironment) = object : SymbolProcessor {
+                            var round = 0
+                            override fun process(resolver: Resolver): List<KSAnnotated> {
+                                val (name, code) = when (++round) {
+                                    1 -> "Late" to """@Controller("/late") class Late {
+                                        @Get("/b") fun b(): LaterDto = LaterDto("b")
+                                    }"""
+                                    2 -> "LaterDto" to "@kotlinx.serialization.Serializable data class LaterDto(val text: String)"
+                                    else -> return emptyList()
+                                }
+                                environment.codeGenerator.createNewFile(Dependencies.ALL_FILES, "fixture", name)
+                                    .bufferedWriter().use { it.write("package fixture\nimport neton.core.annotations.*\n$code") }
+                                return emptyList()
+                            }
+                        }
+                    }
+                }
                 // 生成的源码引用 Native-only 的运行时类型，在 JVM 上编译不过；
                 // 这里要验证的是 KSP 阶段的诊断，所以只跑处理器不跑后续编译
                 withCompilation = false
@@ -168,6 +198,35 @@ class ControllerProcessorDiagnosticsTest {
             .filter { it.isFile && it.extension == "kt" }
             .joinToString("\n") { it.readText() }
         return Compiled(result, generated)
+    }
+
+    @Test fun laterRoundsResolveBothControllersBeforeWritingOneInventory() {
+        val compiled = compile("""@Get("/a") fun a(): LaterDto = LaterDto("a")""", late = true)
+        assertFalse("NETON_CONTROLLER_UNRESOLVED" in compiled.result.messages, compiled.result.messages)
+        for (path in listOf("/fixture/a", "/late/b")) {
+            assertEquals(1, compiled.generatedSource.split("pattern = \"$path\"").size - 1, compiled.result.messages)
+        }
+        assertContains(compiled.generatedSource, "FixtureRouteInitializer.initialize(ctx)")
+        assertContains(compiled.generatedSource, "registerContractRoutes")
+        assertContains(compiled.generatedSource, "LaterDto.serializer()")
+    }
+
+    @Test fun duplicateIdsAndConflictingSecurityPointAtHandlers() {
+        val result = compile("""
+            @Get("/x") @neton.doc.annotations.ApiOperation("same") fun first() = "a"
+            @Get("/y") @neton.doc.annotations.ApiOperation("same") fun second() = "b"
+            @Get("/z") @neton.core.annotations.AllowAnonymous @neton.core.annotations.RequireAuth fun both() = "c"
+        """, late = true).result
+        assertContains(result.messages, "NETON_DOC_DUPLICATE_ID: same")
+        assertContains(result.messages, "first (Fixture.kt:")
+        assertContains(result.messages, "second (Fixture.kt:")
+        assertContains(result.messages, "NETON_DOC_SECURITY")
+    }
+
+    @Test fun unresolvedControllerCannotPublishPartialRoutes() {
+        val compiled = compile("""@Get("/missing") fun missing(): Missing = error("missing")""")
+        assertContains(compiled.result.messages, "NETON_CONTROLLER_UNRESOLVED")
+        assertFalse("GeneratedInitializer" in compiled.generatedSource)
     }
 
     private fun assertRejected(body: String, vararg expectedFragments: String) {

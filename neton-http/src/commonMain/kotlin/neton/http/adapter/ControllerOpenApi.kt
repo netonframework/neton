@@ -22,7 +22,7 @@ internal fun controllerOpenApiOperation(
     mounted: MountedRoute, operationId: String, security: List<Map<String, List<String>>>? = null,
 ): OpenApiOperation {
     val wire = (mounted.route.handler as? ControllerWireMetadata)?.wireMetadata()
-        ?: error("NETON_OPENAPI_METADATA: missing generated controller metadata for $operationId")
+        ?: error("NETON_OPENAPI_METADATA: missing route wire metadata for $operationId")
     check(wire.unsupported == null) { "NETON_OPENAPI_METADATA: $operationId: ${wire.unsupported}" }
     check(wire.requestValidator == null || wire.requestBounds != null) {
         "NETON_OPENAPI_VALIDATOR: no verified mapping for ${wire.requestValidator}"
@@ -103,13 +103,19 @@ internal fun controllerOpenApiOperation(
         responses, request, security, docs)
 }
 
+private fun kotlinx.serialization.json.JsonObjectBuilder.integerRange(int32: Boolean) {
+    put("format", if (int32) "int32" else "int64")
+    put("minimum", if (int32) Int.MIN_VALUE.toLong() else Long.MIN_VALUE)
+    put("maximum", if (int32) Int.MAX_VALUE.toLong() else Long.MAX_VALUE)
+}
+
 private fun scalarSchema(type: String) = buildJsonObject {
     when (type) {
         "kotlin.String" -> put("type", "string")
         "kotlin.Boolean" -> put("type", "boolean")
         "kotlin.Int", "kotlin.Long" -> {
             put("type", "integer")
-            put("format", if (type == "kotlin.Int") "int32" else "int64")
+            integerRange(type == "kotlin.Int")
         }
         else -> error("NETON_OPENAPI_BINDING: $type")
     }
@@ -157,16 +163,7 @@ private fun controllerJsonSchema(
             if (labels.isNotEmpty()) put("x-enum-descriptions", JsonObject(labels.toMap()))
             fields[path]?.example?.takeIf(String::isNotBlank)?.let { require(it in entries) }
         }
-        PrimitiveKind.INT -> {
-            put("format", "int32")
-            put("minimum", Int.MIN_VALUE)
-            put("maximum", Int.MAX_VALUE)
-        }
-        PrimitiveKind.LONG -> {
-            put("format", "int64")
-            put("minimum", Long.MIN_VALUE)
-            put("maximum", Long.MAX_VALUE)
-        }
+        PrimitiveKind.INT, PrimitiveKind.LONG -> integerRange(descriptor.kind == PrimitiveKind.INT)
         StructureKind.CLASS -> {
             val names = (0 until descriptor.elementsCount).map(descriptor::getElementName)
             check(bounds.all { it.field in names }) { "NETON_OPENAPI_VALIDATOR: rule does not map to a wire field" }

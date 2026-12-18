@@ -71,6 +71,14 @@ object ModuleFragmentSink {
     fun hasFragments(moduleId: String): Boolean =
         sinks[moduleId]?.fragments?.isNotEmpty() == true
 
+    internal fun resetRoutes(moduleId: String) {
+        sinks[moduleId]?.apply {
+            routes.clear()
+            fragments.removeAll { it.domain == "routes" }
+            stats.remove("routes")
+        }
+    }
+
     internal fun addRoute(moduleId: String, route: ManifestRoute) {
         sink(moduleId).routes.add(route)
     }

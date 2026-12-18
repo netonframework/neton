@@ -9,6 +9,8 @@ private fun KSAnnotated.api(name: String) = named("neton.doc.annotations.$name")
 private fun KSAnnotation?.docArg(key: String) = this?.arguments?.firstOrNull { it.name?.asString() == key }?.value
 private fun KSAnnotation?.text(key: String = "value") = (docArg(key) as? String).orEmpty().trim()
 
+internal fun KSFunctionDeclaration.explicitOperationId() = api("ApiOperation").firstOrNull().text("id")
+
 internal class ControllerDocs(private val function: KSFunctionDeclaration, private val includeKDoc: Boolean) {
     private val fields = linkedMapOf<String, String>()
     private val parameters = mutableListOf<String>()
@@ -97,7 +99,7 @@ internal class ControllerDocs(private val function: KSFunctionDeclaration, priva
         val reason = hidden?.let { kotlinString(it.text("reason").ifBlank { "@ApiHidden" }) }
         val deprecated = function.named("kotlin.Deprecated").any() || owner.named("kotlin.Deprecated").any()
         return """override fun documentation() = $prefix.ControllerDocumentation(
-            ${kotlinString(op.text("id"))}, ${kotlinString(summary)}, ${kotlinString(description)},
+            ${kotlinString(function.explicitOperationId())}, ${kotlinString(summary)}, ${kotlinString(description)},
             listOf($tags), ${kotlinString(tag.text("description"))}, $reason, $deprecated,
             listOf(${parameters.joinToString()}), mapOf($entries), listOf($responses))"""
     }

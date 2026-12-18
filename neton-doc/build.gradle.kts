@@ -14,5 +14,6 @@ kotlin {
     }
     sourceSets.commonTest.dependencies {
         implementation(kotlin("test"))
+        implementation(project(":neton-routing"))
     }
 }

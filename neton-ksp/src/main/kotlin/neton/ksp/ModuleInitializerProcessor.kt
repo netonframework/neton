@@ -79,30 +79,36 @@ class ModuleInitializerProcessor(
             ModuleFragmentSink.clear(moduleId)
             return emptyList()
         }
-        val dependencies = Dependencies(
-            aggregating = true,
-            *resolver.getAllFiles().toList().toTypedArray()
-        )
-
-        // 零 fragment 且无 @Module 锚点 → 旧兼容行为 (跳过)。但 @Module 锚点存在时,
-        // 即便没有 routes/logics/validators (纯 runtime 模块, 如 assistant: 全副作用
-        // 启动序列 + RuntimeBootstrap), 也必须生成 manifest —— 否则 application registry
-        // 的 manifest 探测 fall back 不到, 整个模块丢失。
-        if (anchor == null && !ModuleFragmentSink.hasFragments(moduleId)) {
-            logger.info("ModuleInitializer[$moduleId]: no fragments + no @Module anchor, skip generation")
-            return emptyList()
+        val pascal = moduleId.toPascalCase()
+        fun present(name: String) = resolver.getClassDeclarationByName(resolver.getKSNameFromString(name)) != null
+        val origin = anchor?.source?.let { sourceOrigin(it, it.qualifiedName?.asString().orEmpty()) }
+        val deps = declaredDependencies.toList()
+        val migrations = anchor?.migrations
+        val hasMigrations = migrations != null && present("init.generated.${pascal}MigrationResources")
+        val hasBootstrap = migrations != null && present("init.${pascal}RuntimeBootstrap")
+        publish = {
+            if (origin != null && migrations != null) {
+                generateModuleManifest(moduleId, origin, deps, migrations, hasMigrations, hasBootstrap)
+            } else if (ModuleFragmentSink.hasFragments(moduleId)) {
+                generateModuleInitializer(moduleId, Dependencies.ALL_FILES, deps)
+            }
         }
-
-        if (anchor != null) {
-            generateModuleManifest(resolver, moduleId, anchor, dependencies)
-        } else {
-            generateModuleInitializer(moduleId, dependencies, declaredDependencies)
-        }
-
-        // 清空该 moduleId 的 sink，避免多轮累积
-        ModuleFragmentSink.clear(moduleId)
-
         return emptyList()
+    }
+
+    private var publish: (() -> Unit)? = null
+
+    override fun finish() {
+        try {
+            publish?.invoke()
+        } finally {
+            options["neton.moduleId"]?.let(ModuleFragmentSink::clear)
+        }
+    }
+
+    override fun onError() {
+        publish = null
+        options["neton.moduleId"]?.let(ModuleFragmentSink::clear)
     }
 
     private data class ModuleAnchor(
@@ -194,23 +200,19 @@ class ModuleInitializerProcessor(
     // ---------- Manifest 模式 (MANIFEST-P1) ----------
 
     private fun generateModuleManifest(
-        resolver: Resolver,
-        moduleId: String,
-        anchor: ModuleAnchor,
-        dependencies: Dependencies
+        moduleId: String, origin: String, dependsOn: List<String>,
+        migrations: Boolean, hasMigrations: Boolean, hasBootstrap: Boolean
     ) {
+        val dependencies = Dependencies.ALL_FILES
         val pascalId = moduleId.toPascalCase()
         val className = "${pascalId}ModuleManifest"
         val pkg = "neton.module.$moduleId.generated"
 
         // 约定 FQN 探测（编译期；存在才生成调用）
         val migrationsFqn = "init.generated.${pascalId}MigrationResources"
-        val hasMigrations = resolver.getClassDeclarationByName(
-            resolver.getKSNameFromString(migrationsFqn)
-        ) != null
-        if (anchor.migrations != hasMigrations) {
+        if (migrations != hasMigrations) {
             logger.error(
-                if (anchor.migrations) {
+                if (migrations) {
                     "@Module[$moduleId] declares migrations=true, but $migrationsFqn was not generated"
                 } else {
                     "@Module[$moduleId] declares migrations=false, but $migrationsFqn exists"
@@ -218,9 +220,6 @@ class ModuleInitializerProcessor(
             )
         }
         val bootstrapFqn = "init.${pascalId}RuntimeBootstrap"
-        val hasBootstrap = resolver.getClassDeclarationByName(
-            resolver.getKSNameFromString(bootstrapFqn)
-        ) != null
         val fragments = ModuleFragmentSink.getFragments(moduleId)
             .sortedBy { domainOrder[it.domain] ?: 2 }
         val imports = ModuleFragmentSink.getImports(moduleId)
@@ -257,9 +256,8 @@ class ModuleInitializerProcessor(
             w.write(" * 顺序: configs → logics(@Logic) → RuntimeBootstrap → routes → jobs → validators。\n")
             w.write(" * 模块侧薄壳: `object {X}ModuleInitializer : ModuleInitializer by $className`。\n")
             w.write(" */\n")
-            val origin = sourceOrigin(anchor.source, anchor.source.qualifiedName?.asString().orEmpty())
             w.write("@$MODULE_ARCHITECTURE(${kotlinString(moduleId)}, ")
-            w.write(anchor.dependsOn.joinToString(", ", "[", "]", transform = ::kotlinString))
+            w.write(dependsOn.joinToString(", ", "[", "]", transform = ::kotlinString))
             w.write(", ${kotlinString(origin)})\n")
             w.write("@$MODULE_ROUTE_INVENTORY([\n")
             ModuleFragmentSink.getRoutes(moduleId).forEach { route ->
@@ -271,8 +269,8 @@ class ModuleInitializerProcessor(
             w.write("object $className : ModuleInitializer$contributor {\n\n")
             w.write("    override val moduleId: String = \"$moduleId\"\n\n")
 
-            if (anchor.dependsOn.isNotEmpty()) {
-                val depsList = anchor.dependsOn.joinToString(", ") { "\"$it\"" }
+            if (dependsOn.isNotEmpty()) {
+                val depsList = dependsOn.joinToString(", ") { "\"$it\"" }
                 w.write("    override val dependsOn: List<String> = listOf($depsList)\n\n")
             }
 

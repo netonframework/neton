@@ -30,7 +30,12 @@ kotlin {
         }
     }
 }
-dependencies { add("ksp$capital", project(":neton-ksp")) }
+dependencies {
+    add("ksp$capital", project(":neton-ksp"))
+    if (providers.gradleProperty("gate.lateProcessor").orNull == "true") {
+        add("ksp$capital", project(":examples:ksp-incremental:late-processor"))
+    }
+}
 ksp {
     arg("neton.moduleId", "billing")
     arg("neton.contractMetadata", "true")

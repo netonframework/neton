@@ -43,6 +43,7 @@ kotlin {
         if (providers.gradleProperty("gate.target").getOrElse("macosArm64") == "macosArm64") {
             macosArm64Test.get().dependencies {
                 implementation(project(":examples:ksp-incremental:billing"))
+                implementation(project(":neton-routing"))
             }
         }
         linuxX64Test.get().dependsOn(posixTest)

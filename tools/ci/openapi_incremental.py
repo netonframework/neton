@@ -26,12 +26,13 @@ def exercise(target):
     task = MODULE + ":kspKotlin" + target[0].upper() + target[1:]
     wrapper = ROOT / ("gradlew.bat" if target == "mingwX64" else "gradlew")
 
-    def check(stage, folder, paths, clean=False, cache=False):
+    def check(stage, folder, paths, clean=False, cache=False, late=False):
         result = subprocess.run([
             wrapper, "--project-cache-dir", Path(work) / "gradle",
             f"-Pgate.contractOutput={Path(work) / 'build'}",
             "--console=plain", "--max-workers=2", "-Pnetonstream.local=false",
             f"-Pgate.target={target}", f"-Pgate.billingSources={folder}", "-Pksp.incremental=true",
+            *(["-Pgate.lateProcessor=true"] if late else []),
             "--build-cache" if cache else "--no-build-cache",
             *([MODULE + ":clean"] if clean else []), task,
         ], cwd=ROOT, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=600)
@@ -45,6 +46,10 @@ def exercise(target):
         if (not any(p.name == "BillingModuleManifest.kt" for p in files)
                 or manifest != expected or routes != expected or code.count("override fun wireMetadata()") != len(expected)):
             raise AssertionError((stage, expected, manifest, routes, list(files), result.stdout[-1200:]))
+        if late and ("BillingRouteInitializer.registerRoutes(engine, null)" not in code
+                     or "BillingRouteInitializer.initialize(ctx)" not in code
+                     or "LateReply.serializer()" not in code):
+            raise AssertionError("late DTO or registration missing")
         print(stage, expected, flush=True)
         return files
 
@@ -77,6 +82,15 @@ object Billing
         restored = check("reintroduce", second, ["restored"])
         if check("clean restored", second, ["restored"], clean=True) != restored:
             raise AssertionError("restored output differs from clean")
+
+        source = first / "A.kt"
+        (first / "B.kt").unlink()
+        source.write_text(source.read_text().replace('String = "ok"', 'LateReply = LateReply(1)'))
+        late = check("late seed", first, ["alpha", "late"], clean=True, cache=True, late=True)
+        third = Path(work) / "third"
+        shutil.copytree(first, third)
+        if check("restore", third, ["alpha", "late"], clean=True, cache=True, late=True) != late:
+            raise AssertionError("late-round outputs differ after cache restoration")
 
 
 if __name__ == "__main__":
