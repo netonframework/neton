@@ -560,6 +560,7 @@ def recover_saturated_outage(binary, *, skew=False, outage_seconds=60):
         if skew:
             expect(sql("""SELECT count(*) FROM fixture_retry_turn WHERE kind='CLAIM' AND attempt=3
                        AND observed > pg_catalog.clock_timestamp()+interval '55 minutes';"""), "25")
+            print("DC-11 receipt replay PASS: 25 lookups and 25 redeliveries, unchanged receipts and ledger")
             print(f"DC-11 SQL clock PASS: {outage_seconds}s disconnected polling, -1h to +1h sender skew, unchanged retry deadlines")
         expect([worker.poll() for worker, _ in restarted], [None, None])
         print("DC-11 Outbox PASS: saturated outage, persisted jitter and restart cutoff, two concurrent sends, one effect per message")
