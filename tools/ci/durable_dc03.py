@@ -317,11 +317,12 @@ def start(stack, binary, role, uri, token, relay_port=None, target="ledger", sag
             addresses = re.findall(r"^TRACE (0x[0-9a-f]+) (0x[0-9a-f]+)$", tail, re.M)
             if addresses:
                 names = subprocess.check_output(["addr2line", "-f", "-e", binary, *[a for pair in addresses for a in pair]], text=True)
-                print("DC11 trace", [n[:135] for n in names.splitlines()[::2] if n != "??"][:24], flush=True)
+                print("::notice::DC11 trace", [n[:175] for n in names.splitlines()[::2] if n != "??"][:40], flush=True)
+                print("::notice::frames", addresses[:30], flush=True)
             errors = re.findall(r"\b[\w.]+(?:Error|Exception)\b", tail)
             frames = re.findall(r"kfun:([\w.#$]+)", tail)
             print(f"DC-03 receiver frames={frames[:12]}", flush=True)
-            print(f"DC-03 receiver exit={proc.returncode}, exception types={errors[-6:]}", flush=True)
+            print(f"::notice::DC-03 receiver exit={proc.returncode}, exception types={errors[-6:]}", flush=True)
         stack.callback(report_exit)
     deadline = time.monotonic() + 20
     while proc.poll() is None and time.monotonic() < deadline:

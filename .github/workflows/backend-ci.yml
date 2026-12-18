@@ -40,5 +40,15 @@ jobs:
             ./gradlew --no-daemon -Pnetonstream.local=true -Pneton.database.driver=postgres \
             :examples:durable-dc03:linkReleaseExecutableLinuxX64
       - run: |
-          file examples/durable-dc03/build/bin/linuxX64/releaseExecutable/durable-dc03.kexe
-          python3 -Bu tools/ci/durable_outbox_dispatch.py examples/durable-dc03/build/bin/linuxX64/releaseExecutable/durable-dc03.kexe --clock-jumps-only
+          echo "::notice::$(file examples/durable-dc03/build/bin/linuxX64/releaseExecutable/durable-dc03.kexe)"
+          for i in 1 2 3; do
+            python3 -Bu tools/ci/durable_outbox_dispatch.py examples/durable-dc03/build/bin/linuxX64/releaseExecutable/durable-dc03.kexe --clock-jumps-only > "$RUNNER_TEMP/probe$i" 2>&1 &
+            pids[$i]=$!
+          done
+          failed=0
+          for i in 1 2 3; do
+            wait "${pids[$i]}" || failed=1
+            grep '^::notice::' "$RUNNER_TEMP/probe$i" || true
+            tail -4 "$RUNNER_TEMP/probe$i"
+          done
+          exit "$failed"
