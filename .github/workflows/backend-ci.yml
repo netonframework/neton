@@ -29,6 +29,7 @@ jobs:
           python3 -m unittest discover -s tools/ci -p test_durable_upload_runner.py
           python3 -m unittest discover -s tools/ci -p test_neton_app_gate.py
           python3 -m unittest discover -s tools/ci -p test_openapi_bundle.py
+          python3 -m unittest discover -s tools/ci -p test_checkout_protocols.py
           python3 -m unittest discover -s tools/ci -p test_neton_doc.py
           python3 -m unittest discover -s tools/ci -p test_repeat_transport_tests.py
           python3 -m unittest discover -s tools/ci -p test_http_soak.py

@@ -15,8 +15,18 @@ while read -r name revision; do
     else
         git init "$destination"
         git -C "$destination" remote add origin "https://github.com/netonframework/$name.git"
-        git -C "$destination" fetch --depth=1 origin "$revision"
-        git -C "$destination" checkout --detach FETCH_HEAD
+        # Only retry the network step, always with the same locked object.
+        for attempt in 1 2 3; do
+            if git -C "$destination" fetch --depth=1 origin "$revision"; then
+                break
+            else
+                status=$?
+                echo "$name: fetch $revision failed (attempt $attempt/3, exit $status)" >&2
+                if [[ $attempt == 3 ]]; then exit "$status"; fi
+                sleep "$((attempt * 10))"
+            fi
+        done
+        git -C "$destination" checkout --detach "$revision"
     fi
     echo "$name $(git -C "$destination" rev-parse HEAD)"
 done < "$root/tools/ci/protocol-sources.lock"
