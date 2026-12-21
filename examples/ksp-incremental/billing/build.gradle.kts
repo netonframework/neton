@@ -12,6 +12,8 @@ providers.gradleProperty("gate.contractOutput").orNull?.let {
 }
 
 val gateTarget = providers.gradleProperty("gate.target").getOrElse("macosArm64")
+// Relocation compares consumers of the same Native artifacts, including cinterop libraries.
+val frozenClasspath = providers.gradleProperty("gate.nativeClasspath").orNull
 val capital = gateTarget.replaceFirstChar { it.uppercase() }
 kotlin {
     when (gateTarget) {
@@ -24,9 +26,13 @@ kotlin {
     sourceSets.commonMain {
         kotlin.setSrcDirs(listOf(providers.gradleProperty("gate.billingSources").getOrElse("src/commonMain/kotlin")))
         dependencies {
-            implementation(project(":neton-core"))
-            implementation(project(":neton-validation"))
-            implementation(libs.kotlinx.serialization.json)
+            if (frozenClasspath == null) {
+                implementation(project(":neton-core"))
+                implementation(project(":neton-validation"))
+                implementation(libs.kotlinx.serialization.json)
+            } else {
+                implementation(files(file(frozenClasspath).readLines().map { file(it) }))
+            }
         }
     }
 }
@@ -39,4 +45,16 @@ dependencies {
 ksp {
     arg("neton.moduleId", "billing")
     arg("neton.contractMetadata", "true")
+}
+
+providers.gradleProperty("gate.snapshotClasspath").orNull?.let { destination ->
+    val libraries = configurations.named("${gateTarget}CompileKlibraries")
+    tasks.register("snapshotBillingClasspath") {
+        dependsOn(libraries)
+        doLast {
+            val artifacts = libraries.get().files
+            check(artifacts.isNotEmpty() && artifacts.all { it.exists() })
+            file(destination).writeText(artifacts.joinToString("\n") { it.absolutePath })
+        }
+    }
 }

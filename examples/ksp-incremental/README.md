@@ -49,7 +49,9 @@ incremental gate above or certify arbitrary production profiles.
 
 Run `python3 tools/ci/openapi_incremental.py --target macosArm64` from a Git checkout.
 The other accepted targets are linuxX64, linuxArm64 and mingwX64. The gate copies
-tracked working files into two temporary projects. Gradle must restore the Billing
+tracked working files into a producer and two independent consumer projects.
+The producer resolves the Native compile classpath once so that relocation
+changes the consumer root without also rebuilding its Native dependencies. Gradle must restore the Billing
 KSP task FROM-CACHE in the second project. Each incremental edit, sibling removal,
 empty inventory, reintroduction and generated-only case is compared file for file
 against a clean invocation in the first project. An independent processor contributes

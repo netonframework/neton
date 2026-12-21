@@ -40,14 +40,14 @@ def exercise(target):
         project = folder.parent
         output = project / "gate-output/generated/ksp" / target
         result = subprocess.run([
-            project / wrapper,
+            project / wrapper, f"-Pgate.nativeClasspath={classpath}",
             f"-Pgate.contractOutput={project / 'gate-output'}",
             "--console=plain", "--max-workers=2", "-Pnetonstream.local=false",
             f"-Pgate.target={target}", f"-Pgate.billingSources={folder}", "-Pksp.incremental=true",
             *(["-Pgate.lateProcessor=true"] if late else []),
             "--build-cache" if cache else "--no-build-cache",
             *([MODULE + ":clean"] if clean else []), task,
-        ], cwd=project, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=600)
+        ], cwd=project, text=True, errors="replace", stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=600)
         if result.returncode or (stage == "restore" and f"{task} FROM-CACHE" not in result.stdout):
             raise RuntimeError(result.stdout[-3000:])
         files = {p.relative_to(output): p.read_text(encoding="utf-8") for p in output.rglob("*.kt")}
@@ -70,6 +70,14 @@ def exercise(target):
     with tempfile.TemporaryDirectory() as work:
         first = Path(work) / "seed" / "inputs"
         second = Path(work) / "relocated" / "inputs"
+        classpath = Path(work) / "native-inputs.txt"
+        producer = Path(work) / "producer"
+        checkout(producer)
+        subprocess.run([
+            producer / wrapper, "--console=plain", "--max-workers=2", "-Pnetonstream.local=false",
+            f"-Pgate.target={target}", f"-Pgate.snapshotClasspath={classpath}",
+            MODULE + ":snapshotBillingClasspath",
+        ], cwd=producer, check=True, timeout=600)
         checkout(first.parent)
         checkout(second.parent)
         first.mkdir()
