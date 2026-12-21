@@ -24,6 +24,8 @@ internal fun commandDeps(type: KSClassDeclaration): String =
 
 /** Selected modules contribute only static descriptors. Never invoke a serving initializer for CLI. */
 internal class CommandGeneration(private val env: SymbolProcessorEnvironment, private val resolver: Resolver) {
+    private val moduleFragments = ModuleFragmentSink.forCompilation(env.codeGenerator)
+
     private val names = mutableSetOf<String>()
     private val catalogs = mutableListOf<String>()
     private val bindings = mutableListOf<String>()
@@ -44,8 +46,8 @@ internal class CommandGeneration(private val env: SymbolProcessorEnvironment, pr
             }
             catalogs += "$pkg.GeneratedCommands.commands()"
             if (module != null) {
-                ModuleFragmentSink.addStat(module, "commands", entries.size)
-                ModuleFragmentSink.addFragment(module, "commands", "Commands use the static catalog", "")
+                moduleFragments.addStat(module, "commands", entries.size)
+                moduleFragments.addFragment(module, "commands", "Commands use the static catalog", "")
             }
         }
         if (module != null) return false

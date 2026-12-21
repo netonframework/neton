@@ -1,4 +1,4 @@
-"""Run the route inventory and controller wire comparison on an idle KSP fixture."""
+"""Compare real generated files across independent project roots and incremental histories."""
 import argparse
 from pathlib import Path
 import re
@@ -22,20 +22,32 @@ class {name} {{
 ''')
 
 
+def checkout(destination):
+    # Copy tracked working files, including local changes, without build outputs or project caches.
+    files = subprocess.check_output(["git", "ls-files", "-z", "--cached"], cwd=ROOT).decode().split("\0")
+    for name in filter(None, files):
+        source = ROOT / name
+        if source.is_file():
+            (destination / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, destination / name)
+
+
 def exercise(target):
     task = MODULE + ":kspKotlin" + target[0].upper() + target[1:]
-    wrapper = ROOT / ("gradlew.bat" if target == "mingwX64" else "gradlew")
+    wrapper = "gradlew.bat" if target == "mingwX64" else "gradlew"
 
     def check(stage, folder, paths, clean=False, cache=False, late=False):
+        project = folder.parent
+        output = project / "gate-output/generated/ksp" / target
         result = subprocess.run([
-            wrapper, "--project-cache-dir", Path(work) / "gradle",
-            f"-Pgate.contractOutput={Path(work) / 'build'}",
+            project / wrapper,
+            f"-Pgate.contractOutput={project / 'gate-output'}",
             "--console=plain", "--max-workers=2", "-Pnetonstream.local=false",
             f"-Pgate.target={target}", f"-Pgate.billingSources={folder}", "-Pksp.incremental=true",
             *(["-Pgate.lateProcessor=true"] if late else []),
             "--build-cache" if cache else "--no-build-cache",
             *([MODULE + ":clean"] if clean else []), task,
-        ], cwd=ROOT, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=600)
+        ], cwd=project, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=600)
         if result.returncode or (stage == "restore" and f"{task} FROM-CACHE" not in result.stdout):
             raise RuntimeError(result.stdout[-3000:])
         files = {p.relative_to(output): p.read_text(encoding="utf-8") for p in output.rglob("*.kt")}
@@ -54,9 +66,10 @@ def exercise(target):
         return files
 
     with tempfile.TemporaryDirectory() as work:
-        # Isolate the billing module from the normal Native wire fixture and its caches.
-        output = Path(work) / "build/generated/ksp" / target
-        first = Path(work) / "first"
+        first = Path(work) / "seed" / "inputs"
+        second = Path(work) / "relocated" / "inputs"
+        checkout(first.parent)
+        checkout(second.parent)
         first.mkdir()
         (first / "Billing.kt").write_text('''package fixture.billing
 import neton.core.annotations.Module
@@ -66,34 +79,41 @@ object Billing
         controller(first, "A", "alpha")
         controller(first, "B", "beta")
         original = check("seed", first, ["alpha", "beta"], clean=True, cache=True)
-        second = Path(work) / "second"
         shutil.copytree(first, second)
         if check("restore", second, ["alpha", "beta"], clean=True, cache=True) != original:
             raise AssertionError("relocated output differs")
-        controller(second, "A", "changed")
-        check("edit", second, ["changed", "beta"])
-        (second / "B.kt").unlink()
-        check("remove sibling", second, ["changed"])
-        (second / "A.kt").unlink()
-        empty = check("remove last", second, [])
-        if check("clean empty", second, [], clean=True) != empty:
-            raise AssertionError("stale output after last route removal")
-        controller(second, "Generated", "restored")
-        restored = check("reintroduce", second, ["restored"])
-        if check("clean restored", second, ["restored"], clean=True) != restored:
-            raise AssertionError("restored output differs from clean")
+        def compare(stage, paths, late=False):
+            actual = check(stage, second, paths, late=late)
+            shutil.rmtree(first)
+            shutil.copytree(second, first)
+            expected = check("clean " + stage, first, paths, clean=True, late=late)
+            if actual != expected:
+                raise AssertionError(f"{stage}: generated sources differ from clean build")
 
+        changed = "changed-" + target.lower()
+        controller(second, "A", changed)
+        compare("edit", [changed, "beta"])
+        (second / "B.kt").unlink()
+        compare("remove sibling", [changed])
+        (second / "A.kt").unlink()
+        compare("remove last", [])
+        controller(second, "Generated", "restored")
+        compare("reintroduce", ["restored"])
+
+        (first / "Generated.kt").unlink()
+        controller(first, "A", "alpha")
         source = first / "A.kt"
-        (first / "B.kt").unlink()
         source.write_text(source.read_text().replace('String = "ok"', 'LateReply = LateReply(1)'))
         late = check("late seed", first, ["alpha", "late"], clean=True, cache=True, late=True)
-        third = Path(work) / "third"
-        shutil.copytree(first, third)
-        if check("restore", third, ["alpha", "late"], clean=True, cache=True, late=True) != late:
+        shutil.rmtree(second)
+        shutil.copytree(first, second)
+        if check("restore", second, ["alpha", "late"], clean=True, cache=True, late=True) != late:
             raise AssertionError("late-round outputs differ after cache restoration")
+        (second / "A.kt").unlink()
+        compare("generated only", ["late"], late=True)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--target", required=True, choices=["macosArm64", "linuxX64", "mingwX64"])
+    parser.add_argument("--target", required=True, choices=["macosArm64", "linuxX64", "linuxArm64", "mingwX64"])
     exercise(parser.parse_args().target)

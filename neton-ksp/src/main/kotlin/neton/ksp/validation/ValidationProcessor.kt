@@ -40,6 +40,8 @@ class ValidationProcessor(
     private val logger: KSPLogger,
     private val options: Map<String, String> = emptyMap()
 ) : SymbolProcessor {
+    private val moduleFragments = ModuleFragmentSink.forCompilation(codeGenerator)
+
 
     private val moduleId: String? = options["neton.moduleId"]?.takeIf { it.isNotBlank() }
     private val generated = mutableSetOf<String>()
@@ -96,7 +98,7 @@ class ValidationProcessor(
             generated += name
         }
         generatedCount += fresh.size
-        moduleId?.let { ModuleFragmentSink.addStat(it, "validators", generatedCount) }
+        moduleId?.let { moduleFragments.addStat(it, "validators", generatedCount) }
         return emptyList()
     }
 

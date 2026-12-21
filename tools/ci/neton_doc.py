@@ -78,7 +78,54 @@ def changed_surfaces(previous, current):
     return changes
 
 
+PUBLIC_FILES = {"openapi.json", "index.html", "doc-assets/scalar.js", "doc-assets/LICENSE"}
+
+
+def public_hashes(public):
+    if public.is_symlink() or not public.is_dir():
+        raise ValueError("missing or invalid public directory")
+    files = {}
+    for path in public.rglob("*"):
+        name = path.relative_to(public).as_posix()
+        if path.is_symlink() or (name not in PUBLIC_FILES and name != "doc-assets"):
+            raise ValueError(f"unexpected public entry: {name}")
+        if path.is_file():
+            files[name] = digest(path.read_bytes())
+    if set(files) != PUBLIC_FILES:
+        raise ValueError("incomplete public directory")
+    return files
+
+
+def verify_package(target):
+    """Verify the private completion record against the exact directory about to be deployed."""
+    report = json.loads((target / "report.json").read_bytes(), object_pairs_hook=unique)
+    files = public_hashes(target / "public")
+    if files != report["publicSha256"] or files["openapi.json"] != report["openapiSha256"]:
+        raise ValueError("public content mismatch")
+    return report
+
+
 def package_doc(source, target, archive=None, baseline=None):
+    # A stale report must not certify a failed run, even if parsing fails before the first write.
+    target.mkdir(parents=True, exist_ok=True)
+    marker = target / "report.json"
+    marker.unlink(missing_ok=True)
+    with tempfile.TemporaryDirectory(dir=target) as folder:
+        stage = Path(folder)
+        report = build_doc(source, stage, archive, baseline)
+        public = target / "public"
+        if public.is_symlink() or (public / "doc-assets").is_symlink():
+            raise ValueError("invalid public directory")
+        (public / "doc-assets").mkdir(parents=True, exist_ok=True)
+        for name in sorted(PUBLIC_FILES):
+            (stage / "public" / name).replace(public / name)
+        if public_hashes(public) != report["publicSha256"]:
+            raise ValueError("public content changed during publication")
+        (stage / "report.json").replace(marker)
+    return report
+
+
+def build_doc(source, target, archive, baseline):
     if source.stat().st_size > 2 * LIMIT + 4:
         raise ValueError("export exceeds limit")
     raw, ledger = source.read_bytes().splitlines()
@@ -108,7 +155,8 @@ def package_doc(source, target, archive=None, baseline=None):
         assets(public / "doc-assets", archive)
     (public / "index.html").write_text(PAGE)
     (public / "openapi.json").write_bytes(raw)
-    (target / "report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False))
+    report["publicSha256"] = public_hashes(public)
+    (target / "report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
     return report
 
 
@@ -120,3 +168,4 @@ if __name__ == "__main__":
     parser.add_argument("--baseline", type=Path)
     args = parser.parse_args()
     package_doc(args.source, args.target, args.archive, args.baseline)
+    verify_package(args.target)

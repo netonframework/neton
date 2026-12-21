@@ -4,10 +4,42 @@ import unittest
 from unittest.mock import patch
 from pathlib import Path
 
-from neton_doc import assets, package_doc, signature
+from neton_doc import PUBLIC_FILES, assets, package_doc, signature, verify_package
 
 
 class DocPackagingTest(unittest.TestCase):
+    def test_publication_requires_all_files_and_a_successful_generation(self):
+        def fixture(path, _):
+            path.mkdir(parents=True)
+            (path / "scalar.js").write_bytes(b"js")
+            (path / "LICENSE").write_bytes(b"license")
+
+        with tempfile.TemporaryDirectory() as work, patch("neton_doc.assets", side_effect=fixture):
+            target = Path(work)
+            source = target / "source"
+            source.write_text('{"openapi":"3.2.1","info":{"title":"Test","version":"1"},"paths":{}}\n[]')
+            report = package_doc(source, target, source)
+            self.assertEqual(report, verify_package(target))
+            for name in PUBLIC_FILES:
+                path = target / "public" / name
+                original = path.read_bytes()
+                path.unlink()
+                with self.assertRaisesRegex(ValueError, "incomplete"):
+                    verify_package(target)
+                path.write_bytes(original + b"x")
+                with self.assertRaisesRegex(ValueError, "mismatch"):
+                    verify_package(target)
+                path.write_bytes(original)
+            source.write_text(source.read_text().replace("Test", "Revised"))
+            revised = package_doc(source, target, source)
+            self.assertEqual(report["runtimeSha256"], revised["runtimeSha256"])
+            self.assertNotEqual(report["openapiSha256"], revised["openapiSha256"])
+            with patch.object(Path, "replace", side_effect=OSError("interrupted")), self.assertRaises(OSError):
+                package_doc(source, target, source)
+            self.assertFalse((target / "report.json").exists())
+            with self.assertRaises(FileNotFoundError):
+                verify_package(target)
+
     def test_description_changes_only_document(self):
         schema = {"properties": {"description": {"type": "string", "example": "A"}}}
         doc = {"paths": {"/": {"get": {"description": "first", "responses": {"200": schema}}}}}

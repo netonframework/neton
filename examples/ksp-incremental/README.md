@@ -47,10 +47,12 @@ incremental gate above or certify arbitrary production profiles.
 
 ### OpenAPI route cache regression
 
-Run `python3 tools/ci/openapi_incremental.py --target macosArm64` (or linuxX64).
-Use an idle checkout. The script creates temporary source, Gradle project cache and
-billing build directories. It requires a FROM-CACHE hit after relocating the sources.
-It compares every GET declaration with the registered path and the count of wire
-metadata providers. Both empty and restored outputs must match a clean build.
-The additional source is written before invoking KSP. This does not simulate a
-second processor producing a new controller within the same compilation.
+Run `python3 tools/ci/openapi_incremental.py --target macosArm64` from a Git checkout.
+The other accepted targets are linuxX64, linuxArm64 and mingwX64. The gate copies
+tracked working files into two temporary projects. Gradle must restore the Billing
+KSP task FROM-CACHE in the second project. Each incremental edit, sibling removal,
+empty inventory, reintroduction and generated-only case is compared file for file
+against a clean invocation in the first project. An independent processor contributes
+a Controller and a DTO in separate rounds. Each target edits a distinct route under
+the same billing module ID. The gate checks generated sources. The Native execution
+gate and the linked OpenAPI fixture cover compilation and runtime behavior.

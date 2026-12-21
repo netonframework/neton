@@ -12,6 +12,8 @@ class ControllerProcessor(
     private val logger: KSPLogger,
     private val options: Map<String, String> = emptyMap()
 ) : SymbolProcessor {
+    private val moduleFragments = ModuleFragmentSink.forCompilation(codeGenerator)
+
 
     private val moduleId: String? = options["neton.moduleId"]?.takeIf { it.isNotBlank() }
     private val contractMetadata = options["neton.contractMetadata"] == "true"
@@ -46,7 +48,7 @@ class ControllerProcessor(
         pending = deferred.map { it.qualifiedName!!.asString() }
         publish = null
         if (deferred.isEmpty() && controllers.isNotEmpty()) {
-            moduleId?.let(ModuleFragmentSink::resetRoutes)
+            moduleId?.let(moduleFragments::resetRoutes)
             operationOrigins.clear()
             generateInitializer(controllers)
         }
@@ -56,13 +58,13 @@ class ControllerProcessor(
     override fun finish() {
         if (pending.isNotEmpty()) {
             logger.error("NETON_CONTROLLER_UNRESOLVED: " + pending.joinToString())
-            moduleId?.let(ModuleFragmentSink::clear)
+            moduleId?.let(moduleFragments::clear)
         } else publish?.invoke()
     }
 
     override fun onError() {
         publish = null
-        moduleId?.let(ModuleFragmentSink::clear)
+        moduleId?.let(moduleFragments::clear)
     }
 
     /**
@@ -119,9 +121,9 @@ class ControllerProcessor(
 
         if (moduleId != null) {
             // 写 sink 片段：ModuleInitializer 委托调用
-            ModuleFragmentSink.addStat(moduleId, "routes", getTotalRouteCount(controllers))
-            ModuleFragmentSink.addImport(moduleId, "import $generatedPkg.$generatedClassName")
-            ModuleFragmentSink.addFragment(
+            moduleFragments.addStat(moduleId, "routes", getTotalRouteCount(controllers))
+            moduleFragments.addImport(moduleId, "import $generatedPkg.$generatedClassName")
+            moduleFragments.addFragment(
                 moduleId,
                 "routes",
                 "注册路由（${controllers.size} 个控制器）",
@@ -507,7 +509,7 @@ ${
         }
         val routeGroup = routeGroupFromPackage(controller)
         moduleId?.let { id ->
-            ModuleFragmentSink.addRoute(id, ManifestRoute(
+            moduleFragments.addRoute(id, ManifestRoute(
                 method = httpMethod,
                 pattern = fullPath,
                 group = routeGroup.orEmpty(),

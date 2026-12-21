@@ -41,6 +41,8 @@ class LogicProcessor(
     private val logger: KSPLogger,
     private val options: Map<String, String> = emptyMap()
 ) : SymbolProcessor {
+    private val moduleFragments = ModuleFragmentSink.forCompilation(codeGenerator)
+
 
     private var moduleId: String? = options["neton.moduleId"]?.takeIf { it.isNotBlank() }
     private val logicAnnotationName = "neton.core.annotations.Logic"
@@ -164,9 +166,9 @@ class LogicProcessor(
         // fragment：聚合进 generated module initializer（per-request ctx.get 使顺序不敏感，
         // 但仍声明在 routes 之前执行更直观）
         if (!local) {
-            ModuleFragmentSink.addStat(moduleId, "logics", classes.size)
-            ModuleFragmentSink.addImport(moduleId, "import $pkg.$className")
-            ModuleFragmentSink.addFragment(
+            moduleFragments.addStat(moduleId, "logics", classes.size)
+            moduleFragments.addImport(moduleId, "import $pkg.$className")
+            moduleFragments.addFragment(
                 moduleId,
                 "logics",
                 "注册 Logic 组件（${classes.size} 个）",

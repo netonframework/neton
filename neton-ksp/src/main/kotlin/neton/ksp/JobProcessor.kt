@@ -15,6 +15,8 @@ class JobProcessor(
     private val logger: KSPLogger,
     private val options: Map<String, String> = emptyMap()
 ) : SymbolProcessor {
+    private val moduleFragments = ModuleFragmentSink.forCompilation(codeGenerator)
+
 
     private val moduleId: String? = options["neton.moduleId"]?.takeIf { it.isNotBlank() }
     private val jobAnnotationName = "neton.jobs.Job"
@@ -118,15 +120,15 @@ class JobProcessor(
 
     private fun writeToSink(entries: List<JobEntry>) {
         val moduleId = moduleId ?: error("moduleId is required in module mode")
-        ModuleFragmentSink.addStat(moduleId, "jobs", entries.size)
-        ModuleFragmentSink.addImports(
+        moduleFragments.addStat(moduleId, "jobs", entries.size)
+        moduleFragments.addImports(
             moduleId,
             "import neton.jobs.JobDefinition",
             "import neton.jobs.JobSchedule",
             "import neton.jobs.ExecutionMode",
             "import neton.jobs.MutableJobRegistry"
         )
-        entries.forEach { ModuleFragmentSink.addImport(moduleId, "import ${it.fqn}") }
+        entries.forEach { moduleFragments.addImport(moduleId, "import ${it.fqn}") }
 
         val jobDefs = entries.joinToString(",\n") { entry ->
             val schedule = if (entry.cron.isNotBlank()) {
@@ -151,7 +153,7 @@ class JobProcessor(
             append("        ))")
         }
 
-        ModuleFragmentSink.addFragment(moduleId, "jobs", "注册定时任务", code)
+        moduleFragments.addFragment(moduleId, "jobs", "注册定时任务", code)
     }
 
     // endregion

@@ -36,6 +36,8 @@ class ModuleInitializerProcessor(
     private val logger: KSPLogger,
     private val options: Map<String, String>
 ) : SymbolProcessor {
+    private val moduleFragments = ModuleFragmentSink.forCompilation(codeGenerator)
+
 
     private var invoked = false
 
@@ -64,19 +66,19 @@ class ModuleInitializerProcessor(
         val invalid = declaredDependencies.firstOrNull { !MODULE_ARCHITECTURE_ID.matches(it) }
         if (invalid != null) {
             logger.error("NETON_ARCH_INVALID_DEPENDENCY: $moduleId -> $invalid", anchor?.source)
-            ModuleFragmentSink.clear(moduleId)
+            moduleFragments.clear(moduleId)
             return emptyList()
         }
         if (moduleId in declaredDependencies) {
             logger.error("NETON_ARCH_MODULE_CYCLE: $moduleId -> $moduleId", anchor?.source)
-            ModuleFragmentSink.clear(moduleId)
+            moduleFragments.clear(moduleId)
             return emptyList()
         }
         val seen = mutableSetOf<String>()
         val repeated = declaredDependencies.firstOrNull { !seen.add(it) }
         if (repeated != null) {
             logger.error("NETON_ARCH_DUPLICATE_DEPENDENCY: $moduleId -> $repeated", anchor?.source)
-            ModuleFragmentSink.clear(moduleId)
+            moduleFragments.clear(moduleId)
             return emptyList()
         }
         val pascal = moduleId.toPascalCase()
@@ -89,7 +91,7 @@ class ModuleInitializerProcessor(
         publish = {
             if (origin != null && migrations != null) {
                 generateModuleManifest(moduleId, origin, deps, migrations, hasMigrations, hasBootstrap)
-            } else if (ModuleFragmentSink.hasFragments(moduleId)) {
+            } else if (moduleFragments.hasFragments(moduleId)) {
                 generateModuleInitializer(moduleId, Dependencies.ALL_FILES, deps)
             }
         }
@@ -102,13 +104,13 @@ class ModuleInitializerProcessor(
         try {
             publish?.invoke()
         } finally {
-            options["neton.moduleId"]?.let(ModuleFragmentSink::clear)
+            ModuleFragmentSink.release(codeGenerator)
         }
     }
 
     override fun onError() {
         publish = null
-        options["neton.moduleId"]?.let(ModuleFragmentSink::clear)
+        ModuleFragmentSink.release(codeGenerator)
     }
 
     private data class ModuleAnchor(
@@ -220,11 +222,11 @@ class ModuleInitializerProcessor(
             )
         }
         val bootstrapFqn = "init.${pascalId}RuntimeBootstrap"
-        val fragments = ModuleFragmentSink.getFragments(moduleId)
+        val fragments = moduleFragments.getFragments(moduleId)
             .sortedBy { domainOrder[it.domain] ?: 2 }
-        val imports = ModuleFragmentSink.getImports(moduleId)
-        val topLevelDecls = ModuleFragmentSink.getTopLevelDeclarations(moduleId)
-        val stats = ModuleFragmentSink.getStats(moduleId)
+        val imports = moduleFragments.getImports(moduleId)
+        val topLevelDecls = moduleFragments.getTopLevelDeclarations(moduleId)
+        val stats = moduleFragments.getStats(moduleId)
 
         val file = codeGenerator.createNewFile(
             dependencies = dependencies,
@@ -260,7 +262,7 @@ class ModuleInitializerProcessor(
             w.write(dependsOn.joinToString(", ", "[", "]", transform = ::kotlinString))
             w.write(", ${kotlinString(origin)})\n")
             w.write("@$MODULE_ROUTE_INVENTORY([\n")
-            ModuleFragmentSink.getRoutes(moduleId).forEach { route ->
+            moduleFragments.getRoutes(moduleId).forEach { route ->
                 w.write("    ${route.toAnnotation()},\n")
             }
             w.write("])\n")
@@ -329,10 +331,10 @@ class ModuleInitializerProcessor(
         val className = "${pascalId}ModuleInitializer"
         val pkg = "neton.module.$moduleId.generated"
 
-        val fragments = ModuleFragmentSink.getFragments(moduleId)
-        val imports = ModuleFragmentSink.getImports(moduleId)
-        val topLevelDecls = ModuleFragmentSink.getTopLevelDeclarations(moduleId)
-        val stats = ModuleFragmentSink.getStats(moduleId)
+        val fragments = moduleFragments.getFragments(moduleId)
+        val imports = moduleFragments.getImports(moduleId)
+        val topLevelDecls = moduleFragments.getTopLevelDeclarations(moduleId)
+        val stats = moduleFragments.getStats(moduleId)
 
         val file = codeGenerator.createNewFile(
             dependencies = dependencies,

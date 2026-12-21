@@ -34,6 +34,20 @@ def main():
                 raise RuntimeError("The controller was not regenerated from the relocated source")
             if (output / "openapi.json").read_bytes() != (moved / "openapi.json").read_bytes():
                 raise RuntimeError("Source relocation changed the OpenAPI document or operation IDs")
+            inventories = [(folder / "link-inventory.json").read_bytes() for folder in (output, moved)]
+            before, after = ([entry["bytes"] for entry in json.loads(raw)["components"]
+                              if entry["component"] == "project ':examples:ksp-incremental:billing'"]
+                             for raw in inventories)
+            if not before or not after or before == after:
+                raise RuntimeError("Expected relocated Billing klib bytes to change")
+            original_sha = (output / "contract.sha256").read_text().strip()
+            try:
+                verify(output / "contract.zip", inventories[1], original_sha)
+            except ValueError as error:
+                if str(error) != "document or current resolved link inventory mismatch":
+                    raise
+            else:
+                raise RuntimeError("Relocated dependency accepted the old bundle")
             print("NETON_OPENAPI_RELOCATION_OK")
 
 

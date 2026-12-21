@@ -6,6 +6,8 @@ import com.google.devtools.ksp.symbol.*
 
 /** Emit constructor factories. Network and business objects are never constructed during assembly. */
 class ServiceProcessor(private val env: SymbolProcessorEnvironment) : SymbolProcessor {
+    private val moduleFragments = ModuleFragmentSink.forCompilation(env.codeGenerator)
+
     private var processed = false
     private val validName = Regex("[A-Za-z][A-Za-z0-9_-]*")
 
@@ -79,8 +81,8 @@ class ServiceProcessor(private val env: SymbolProcessorEnvironment) : SymbolProc
         val code = registrations.values.joinToString("\n")
         if (module != null) {
             if (registrations.isNotEmpty()) {
-                ModuleFragmentSink.addStat(module, "services", registrations.size)
-                ModuleFragmentSink.addFragment(module, "services", "Service factories", code)
+                moduleFragments.addStat(module, "services", registrations.size)
+                moduleFragments.addFragment(module, "services", "Service factories", code)
             }
             return emptyList()
         }
