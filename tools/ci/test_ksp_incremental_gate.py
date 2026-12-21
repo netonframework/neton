@@ -28,6 +28,17 @@ class GeneratedContractTest(unittest.TestCase):
             f"const val manifestJson = {json.dumps(payload)}\nconst val manifestSha256 = \"{digest}\"\n"
         )
 
+    def test_generated_text_ignores_windows_default_charset(self):
+        read = Path.read_text
+        for file in self.root.glob("*.kt"):
+            file.write_bytes("// 提示 — 路由\n".encode("utf-8") + file.read_bytes())
+
+        def windows_read(file, encoding=None):
+            return read(file, encoding=encoding or "cp1252")
+
+        with patch.object(Path, "read_text", windows_read):
+            inspect_generated(self.root, "clean")
+
     def test_missing_anchor_fails(self):
         (self.root / "AnchorTable.kt").unlink()
         with self.assertRaises(RuntimeError):
