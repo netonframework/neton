@@ -92,7 +92,7 @@ class ValidationProcessor(
                 packageName = model.packageName,
                 fileName = model.validatorSimpleName,
             )
-            OutputStreamWriter(file).use {
+            OutputStreamWriter(file, Charsets.UTF_8).use {
                 ValidatorGenerator.generateFile(it, model, options["neton.contractMetadata"] == "true")
             }
             generated += name

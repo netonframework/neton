@@ -181,7 +181,7 @@ class EntityTableProcessor(
             "\"${col.columnName}\" to \"$sqlType\""
         }
         val file = codeGenerator.createNewFile(dependencies, pkg, "${entityName}Meta")
-        OutputStreamWriter(file).use { w ->
+        OutputStreamWriter(file, Charsets.UTF_8).use { w ->
             w.write(
                 """
 // AUTO-GENERATED - DO NOT EDIT
@@ -238,7 +238,7 @@ internal object ${entityName}Meta : EntityMeta<$entityRef> {
             "${col.propName} = $rhs"
         }.joinToString(",\n        ")
         val file = codeGenerator.createNewFile(dependencies, pkg, "${entityName}RowMapper")
-        OutputStreamWriter(file).use { w ->
+        OutputStreamWriter(file, Charsets.UTF_8).use { w ->
             w.write(
                 """
 // AUTO-GENERATED - DO NOT EDIT
@@ -307,7 +307,7 @@ internal object ${entityName}RowMapper : EntityMapper<$entityRef> {
         if (hasFacade) {
             // 用户已手写 XxxTable Facade → 生成 XxxTableImpl（internal）
             val file = codeGenerator.createNewFile(dependencies, pkg, "${entityName}TableImpl")
-            OutputStreamWriter(file).use { w ->
+            OutputStreamWriter(file, Charsets.UTF_8).use { w ->
                 w.write(
                     """
 // AUTO-GENERATED - DO NOT EDIT
@@ -332,7 +332,7 @@ internal object ${entityName}TableImpl : Table<$entityRef, $idType> by SqlxTable
         } else {
             // 默认模式：直接生成 XxxTable（向后兼容）
             val file = codeGenerator.createNewFile(dependencies, pkg, "${entityName}Table")
-            OutputStreamWriter(file).use { w ->
+            OutputStreamWriter(file, Charsets.UTF_8).use { w ->
                 w.write(
                     """
 // AUTO-GENERATED - DO NOT EDIT
@@ -377,7 +377,7 @@ object ${entityName}Table : Table<$entityRef, $idType> by SqlxTableAdapter<$enti
             "\nimport $facadePkg.${entityName}Table"
         } else ""
         val file = codeGenerator.createNewFile(dependencies, pkg, "${entityName}Extensions")
-        OutputStreamWriter(file).use { w ->
+        OutputStreamWriter(file, Charsets.UTF_8).use { w ->
             w.write(
                 """
 // AUTO-GENERATED - DO NOT EDIT
@@ -453,7 +453,7 @@ suspend fun ${entityName}Table.update(id: $idType, block: ${entityName}UpdateSco
         }
 
         val file = codeGenerator.createNewFile(dependencies, pkg, "${entityName}TableDef")
-        OutputStreamWriter(file).use { w ->
+        OutputStreamWriter(file, Charsets.UTF_8).use { w ->
             w.write(
                 """
 // AUTO-GENERATED - DO NOT EDIT

@@ -137,7 +137,7 @@ class ControllerProcessor(
                 .use { file.writeTo(it) }
         }
 
-        OutputStreamWriter(file).use { writer ->
+        OutputStreamWriter(file, Charsets.UTF_8).use { writer ->
                 writer.write(
                     """
                 package $generatedPkg
