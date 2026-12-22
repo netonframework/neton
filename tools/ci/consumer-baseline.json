@@ -1,0 +1,12 @@
+{
+  "revision": "dc3ba3f0f66be7e84c84e699eabb2faed73a5549",
+  "consumers": {
+    "global-identity": "02b9bc08bc216d472cb72e4fc24870feaec1620e164bb13f14a53e50fbbe0c70",
+    "http-internal": "4a8a6ca0b87ff357e0de2a157118d627f8ca4e49e076a19bdf86653f8a735d77",
+    "internal": "db2c1a5cd7464770735f5f51001d582794b9cfc547818b78c2baaa2f47f90001",
+    "legacy-websocket": "feb327d98d8424d384fcf98157d50703789288056f8837bbb71f65515dd708c2",
+    "opt-in": "7e1ebc97fc8e81e9c33f699ec33664fb9f33e8592beb0ade2c353a8cdfed2fc5",
+    "stable": "17a78ef55c9c53a504f26da4d2c0201f1d68566eac531cba3e5bd35e385eee37",
+    "websocket": "6cdccb13f0d5ec429f03536c55c14e480313d432ccc264daf467d14aada4bd27"
+  }
+}

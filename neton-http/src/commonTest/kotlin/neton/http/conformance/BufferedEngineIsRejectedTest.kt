@@ -8,7 +8,8 @@ import neton.core.http.HttpBodyWriter
 import neton.core.http.adapter.HttpAdapter
 import neton.core.http.adapter.HttpCapability
 import kotlin.test.Test
-import kotlin.test.assertFails
+import kotlin.test.assertContains
+import kotlin.test.assertFailsWith
 
 /**
  * The suite's own negative gate.
@@ -22,9 +23,10 @@ class BufferedEngineIsRejectedTest {
 
     @Test
     fun bufferingEngineFailsTheStreamingCheck() = runTest {
-        assertFails {
+        val failure = assertFailsWith<AssertionError> {
             BufferedSuite().checkStreamingReleasesChunksAsProduced()
         }
+        assertContains(failure.message.orEmpty(), "response was buffered: no chunk reached the client")
     }
 
     /** An engine that claims streaming but writes nothing until the producer returns. */

@@ -126,6 +126,9 @@ class GeneratedOpenApiWireTest {
             .field("properties").field("data").field("properties")
         assertEquals(JsonPrimitive("string"), page.field("next_id")["type"])
         assertEquals(JsonPrimitive("array"), page.field("rows")["type"])
+        val group = page.field("groups").field("items")
+        assertEquals(JsonPrimitive("array"), group["type"])
+        assertEquals(Json.parseToJsonElement("""["object","null"]"""), group.field("items")["type"])
         val server = startServer(registered)
         try {
             for ((query, status) in listOf("ref_id=9007199254740993" to 200, "ref_id=x" to 400, "ref=1" to 400)) {
@@ -137,6 +140,7 @@ class GeneratedOpenApiWireTest {
                     if (status == 200) {
                         val data = Json.parseToJsonElement(received.text).jsonObject.field("data")
                         assertEquals(JsonPrimitive("9007199254740993"), data["next_id"])
+                        assertEquals(Json.parseToJsonElement("[[null],[]]"), data["groups"])
                         assertEquals(Json.parseToJsonElement("""[{"receipt_id":"9007199254740993","count":0},null]"""), data["rows"])
                     }
                 } finally {

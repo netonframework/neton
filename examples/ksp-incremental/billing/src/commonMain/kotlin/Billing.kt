@@ -21,6 +21,7 @@ data class ReceiptInput(@Min(1) val count: Int)
 @Serializable
 data class ReceiptPage<T>(
     val rows: List<T>,
+    val groups: List<List<T>>,
     @SerialName("next_id") @Serializable(with = kotlinx.serialization.builtins.LongAsStringSerializer::class)
     val nextId: Long,
 )
@@ -38,7 +39,7 @@ class BillingContractController {
 
     @Get("/history/page")
     fun history(@neton.core.annotations.Query("ref_id") ref: Long): ReceiptPage<ReceiptView?> =
-        ReceiptPage(listOf(ReceiptView(ref.toString()), null), ref)
+        ReceiptPage(listOf(ReceiptView(ref.toString()), null), listOf(listOf(null), emptyList()), ref)
 
     @Post("/")
     fun create(@Body input: ReceiptInput): ReceiptView = ReceiptView("new", input.count)

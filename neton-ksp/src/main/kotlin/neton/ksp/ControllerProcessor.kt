@@ -971,12 +971,12 @@ ${
         }
     }
 
-    private fun canDescribeJsonCodec(type: KSType, path: Set<String> = emptySet()): Boolean {
+    private fun canDescribeJsonCodec(type: KSType, path: List<String> = emptyList()): Boolean {
         val declaration = type.declaration as? KSClassDeclaration ?: return false
         val name = declaration.qualifiedName?.asString() ?: return false
         if (type.annotations.any { it.qualifiedName()?.startsWith("kotlinx.serialization.") == true }) return false
         if (name in setOf("kotlin.String", "kotlin.Boolean", "kotlin.Int", "kotlin.Long")) return true
-        if (name in path || path.size >= 24) return false
+        if (path.size >= 24 || (name in path && name != "kotlin.collections.List")) return false
         if (name == "kotlin.collections.List") return type.arguments.singleOrNull()?.type?.resolve()
             ?.let { canDescribeJsonCodec(it, path + name) } == true
         if (type.arguments.any { it.type == null }) return false

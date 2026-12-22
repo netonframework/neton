@@ -98,8 +98,13 @@ internal fun checkArchitecture(
     val operations = mutableMapOf<String, String>()
     val registered = mutableMapOf<RouteKey, Pair<ManifestModule, ManifestRoute>>()
     for (module in modules) for (route in module.routes.orEmpty()) {
+        val location = "${module.id} (${route.origin}) ${route.method} ${route.pattern}" +
+            if (route.origin.endsWith(")")) "" else " [source unavailable: ${module.entry}]"
+        if (route.allowAnonymous && (route.requireAuth || route.freshAuth || route.permission != null)) {
+            logger.error("NETON_DOC_SECURITY: anonymous and protected route at $location", module.declaration)
+            return false
+        }
         if (route.operationId.isNotEmpty()) {
-            val location = "${module.id} (${route.origin})"
             val first = operations.putIfAbsent(route.operationId, location)
             if (first != null) {
                 logger.error("NETON_DOC_DUPLICATE_ID: ${route.operationId} at $first and $location", module.declaration)

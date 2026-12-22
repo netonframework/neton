@@ -152,8 +152,18 @@ class ModuleArchitectureDiagnosticsTest {
         assertContains(result.messages, "NETON_DOC_DUPLICATE_ID: readInvoice")
         assertContains(result.messages, "billing (InvoiceController.read)")
         assertContains(result.messages, "catalog (InvoiceController.read)")
+        assertContains(result.messages, "GET /invoices [source unavailable:")
+        assertContains(result.messages, "GET /items [source unavailable:")
         val single = assemble("billing", compiled).compile()
         assertEquals(KotlinCompilation.ExitCode.OK, single.exitCode, single.messages)
+    }
+
+    @Test fun legacyManifestCannotCombineAnonymousAndProtectedAccess() {
+        val legacy = route("/legacy").replace("false, true, false", "true, true, false")
+        val result = assemble("billing", modules(entry("billing", route = legacy))).compile()
+        assertEquals(KotlinCompilation.ExitCode.COMPILATION_ERROR, result.exitCode)
+        assertContains(result.messages, "NETON_DOC_SECURITY: anonymous and protected route at billing")
+        assertContains(result.messages, "GET /legacy [source unavailable:")
     }
 
     @Test fun crossModuleRouteCollisionFailsEvenWithDifferentParameterNames() {

@@ -23,9 +23,17 @@ internal class ControllerDocs(private val function: KSFunctionDeclaration, priva
         .firstOrNull { it.size == 3 && it[0] in listOf("@param", "@property") && it[1] == name }?.last().orEmpty()
 
     private fun field(nodes: List<KSAnnotated>, fallback: String): String? {
-        val annotations = nodes.flatMap { it.api("ApiField").toList() }
-        val values = annotations.map { it.text() to it.text("example") }.distinct()
-        require(values.size <= 1) { "NETON_DOC_FIELD_CONFLICT: ${annotations.map { it.location }}" }
+        val annotations = nodes.flatMap { node -> node.api("ApiField").map { node to it }.toList() }
+        val values = annotations.map { (_, it) -> it.text() to it.text("example") }.distinct()
+        require(values.size <= 1) {
+            val sources = annotations.joinToString(" and ") { (owner, annotation) ->
+                val source = (listOf(annotation, annotation.annotationType) + annotation.arguments)
+                    .firstOrNull { it.location is FileLocation } ?: owner
+                val site = if (owner is KSValueParameter) "param" else "property"
+                sourceOrigin(source, "@$site:ApiField")
+            }
+            "NETON_DOC_FIELD_CONFLICT: $sources"
+        }
         val value = values.firstOrNull()
         if (value == null && fallback.isEmpty()) return null
         return "$prefix.WireFieldInfo(${kotlinString(value?.first.orEmpty().ifBlank { fallback })}, " +
@@ -39,10 +47,10 @@ internal class ControllerDocs(private val function: KSFunctionDeclaration, priva
         parameters += "$prefix.WireParameterInfo($info, ${element?.let(::kotlinString)}, ${literal?.let { "($it).toString()" }})"
     }
 
-    private fun model(type: KSType, path: String, seen: Set<String> = emptySet()) {
+    private fun model(type: KSType, path: String, seen: List<String> = emptyList()) {
         val cls = type.declaration as? KSClassDeclaration ?: return
         val name = cls.qualifiedName?.asString() ?: return
-        if (name in seen || seen.size >= 24) return
+        if (seen.size >= 24 || (name in seen && name != "kotlin.collections.List")) return
         if (name == "kotlin.collections.List") {
             type.arguments.singleOrNull()?.type?.resolve()?.let { model(it, "$path/*", seen + name) }
             return
