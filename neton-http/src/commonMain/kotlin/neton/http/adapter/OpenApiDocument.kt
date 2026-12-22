@@ -60,9 +60,16 @@ internal fun renderOpenApiDocument(
         documented + exclusions.keys == byEndpoint.keys && exclusions.values.none(String::isBlank)) {
         "NETON_OPENAPI_COVERAGE: every mounted route must be exported or explicitly excluded exactly once"
     }
-    require(operations.all { it.operationId.isNotBlank() } &&
-        operations.map { it.operationId }.toSet().size == operations.size) {
-        "NETON_OPENAPI_OPERATION_ID: operation IDs must be nonblank and unique"
+    val origins = mutableMapOf<String, String>()
+    for (operation in operations) {
+        val endpoint = operation.endpoint
+        val route = byEndpoint.getValue(endpoint).route
+        val handler = listOfNotNull(route.controllerClass, route.methodName).joinToString(".")
+        val origin = "${endpoint.method} ${endpoint.pattern} $handler".trimEnd()
+        val first = origins.put(operation.operationId, origin)
+        require(operation.operationId.isNotBlank() && first == null) {
+            "NETON_OPENAPI_OPERATION_ID: '${operation.operationId}' at " + listOfNotNull(first, origin).joinToString(" and ")
+        }
     }
     val paths = operations.groupBy { it.endpoint.pattern }.ordered().mapValues { (_, items) ->
         buildJsonObject {

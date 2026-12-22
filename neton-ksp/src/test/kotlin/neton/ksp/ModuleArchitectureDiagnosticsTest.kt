@@ -96,7 +96,7 @@ class ModuleArchitectureDiagnosticsTest {
         annotation class ModuleRouteDeclaration(
             val method: String, val pattern: String, val group: String, val permissions: Array<String>,
             val allowAnonymous: Boolean, val requireAuth: Boolean, val freshAuth: Boolean,
-            val capabilities: Array<String>, val origin: String,
+            val capabilities: Array<String>, val origin: String, val operationId: String = "",
         )
     """.trimIndent())
 
@@ -138,9 +138,23 @@ class ModuleArchitectureDiagnosticsTest {
     private fun generated(assembly: KotlinCompilation): File =
         assembly.kspSourcesDir.walkTopDown().single { it.name == "GeneratedApplicationModules.kt" }
 
-    private fun route(pattern: String, group: String = "member", capabilities: String = "") =
+    private fun route(pattern: String, group: String = "member", capabilities: String = "", operation: String = "") =
         """@ModuleRouteInventory([ModuleRouteDeclaration("GET", "$pattern", "$group", ["invoice:read"],
-            false, true, false, [$capabilities], "InvoiceController.read")])"""
+            false, true, false, [$capabilities], "InvoiceController.read", "$operation")])"""
+
+    @Test fun explicitOperationIdsAreUniqueAcrossSelectedBinaries() {
+        val compiled = modules(
+            entry("billing", route = route("/invoices", operation = "readInvoice")),
+            entry("catalog", route = route("/items", operation = "readInvoice")),
+        )
+        val result = assemble("billing,catalog", compiled).compile()
+        assertEquals(KotlinCompilation.ExitCode.COMPILATION_ERROR, result.exitCode)
+        assertContains(result.messages, "NETON_DOC_DUPLICATE_ID: readInvoice")
+        assertContains(result.messages, "billing (InvoiceController.read)")
+        assertContains(result.messages, "catalog (InvoiceController.read)")
+        val single = assemble("billing", compiled).compile()
+        assertEquals(KotlinCompilation.ExitCode.OK, single.exitCode, single.messages)
+    }
 
     @Test fun crossModuleRouteCollisionFailsEvenWithDifferentParameterNames() {
         val result = assemble("billing,catalog", modules(

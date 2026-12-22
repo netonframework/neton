@@ -31,11 +31,13 @@ internal data class ManifestRoute(
     val freshAuth: Boolean,
     val capabilities: List<String>,
     val origin: String,
+    val operationId: String = "",
 ) {
     fun toAnnotation(): String = "$MODULE_ROUTE(${kotlinString(method)}, ${kotlinString(pattern)}, " +
         "${kotlinString(group)}, ${listOfNotNull(permission).joinToString(", ", "[", "]", transform = ::kotlinString)}, " +
         "$allowAnonymous, $requireAuth, $freshAuth, " +
-        "${capabilities.joinToString(", ", "[", "]", transform = ::kotlinString)}, ${kotlinString(origin)})"
+        "${capabilities.joinToString(", ", "[", "]", transform = ::kotlinString)}, ${kotlinString(origin)}" +
+        if (operationId.isEmpty()) ")" else ", operationId = ${kotlinString(operationId)})"
 }
 
 internal fun sourceOrigin(node: KSNode, name: String): String {
@@ -51,7 +53,8 @@ internal fun KSAnnotation.manifestRoute(): ManifestRoute {
     val permissions = strings("permissions")
     check(permissions.size <= 1)
     return ManifestRoute(string("method"), string("pattern"), string("group"), permissions.singleOrNull(),
-        flag("allowAnonymous"), flag("requireAuth"), flag("freshAuth"), strings("capabilities"), string("origin"))
+        flag("allowAnonymous"), flag("requireAuth"), flag("freshAuth"), strings("capabilities"), string("origin"),
+        values["operationId"] as? String ?: "")
 }
 
 private data class RouteKey(val group: String, val method: String, val pattern: List<String>)
@@ -92,8 +95,17 @@ internal fun checkArchitecture(
         return true
     }
     if (!modules.all { visit(it.id) }) return false
+    val operations = mutableMapOf<String, String>()
     val registered = mutableMapOf<RouteKey, Pair<ManifestModule, ManifestRoute>>()
     for (module in modules) for (route in module.routes.orEmpty()) {
+        if (route.operationId.isNotEmpty()) {
+            val location = "${module.id} (${route.origin})"
+            val first = operations.putIfAbsent(route.operationId, location)
+            if (first != null) {
+                logger.error("NETON_DOC_DUPLICATE_ID: ${route.operationId} at $first and $location", module.declaration)
+                return false
+            }
+        }
         val shape = route.pattern.substringBefore('?').split('/').filter(String::isNotEmpty).map {
             if (it.startsWith("{") && it.endsWith("}")) "{}" else it
         }

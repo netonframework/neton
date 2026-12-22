@@ -41,14 +41,26 @@ class GeneratedOpenApiWireTest {
             override fun getRoutes() = typed.toList()
         }
         engine.getJson("/billing", ReceiptView.serializer()) { ReceiptView("latest") }
-        val generated = contractRoutes(listOf(BillingModuleManifest)).filter {
-            it.pattern.trimEnd('/') == "/billing" && it.method == neton.core.http.HttpMethod.GET
+        engine.getJson("/billing/{id}", "id", ReceiptView.serializer()) { ReceiptView(it) }
+        kotlin.test.assertFailsWith<IllegalArgumentException> {
+            engine.getJson("/billing/{id}", "other", ReceiptView.serializer()) { ReceiptView(it) }
         }
-        assertEquals(1, generated.size)
+        val generated = contractRoutes(listOf(BillingModuleManifest)).filter {
+            it.pattern.trimEnd('/') in setOf("/billing", "/billing/{id}") && it.method == neton.core.http.HttpMethod.GET
+        }
+        assertEquals(2, generated.size)
         assertEquals(assembleOpenApiRoutes("Billing", "1", generated, profile),
             assembleOpenApiRoutes("Billing", "1", typed, profile))
         val server = startServer(typed)
         try {
+            val pathClient = RawClient(server.port)
+            try {
+                pathClient.send("GET /billing/abc HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                val data = Json.parseToJsonElement(pathClient.readResponse().text).jsonObject.field("data")
+                assertEquals(JsonPrimitive("abc"), data["receipt_id"])
+            } finally {
+                pathClient.close()
+            }
             val client = RawClient(server.port)
             try {
                 client.send("GET /billing HTTP/1.1\r\nHost: localhost\r\n\r\n")
@@ -89,8 +101,28 @@ class GeneratedOpenApiWireTest {
         assertEquals(JsonPrimitive("string"), response.field("properties").field("data")
             .field("properties").field("receipt_id")["type"])
 
+        val page = document.field("paths").field("/billing/history/page").field("get")
+            .field("responses").field("200").field("content").field("application/json").field("schema")
+            .field("properties").field("data").field("properties")
+        assertEquals(JsonPrimitive("string"), page.field("next_id")["type"])
+        assertEquals(JsonPrimitive("array"), page.field("rows")["type"])
         val server = startServer(registered)
         try {
+            for ((query, status) in listOf("ref_id=9007199254740993" to 200, "ref_id=x" to 400, "ref=1" to 400)) {
+                val client = RawClient(server.port)
+                try {
+                    client.send("GET /billing/history/page?$query HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                    val received = client.readResponse()
+                    assertEquals(status, received.status, received.text)
+                    if (status == 200) {
+                        val data = Json.parseToJsonElement(received.text).jsonObject.field("data")
+                        assertEquals(JsonPrimitive("9007199254740993"), data["next_id"])
+                        assertEquals(Json.parseToJsonElement("""[{"receipt_id":"9007199254740993","count":0},null]"""), data["rows"])
+                    }
+                } finally {
+                    client.close()
+                }
+            }
             getenv("NETON_OPENAPI_EXTERNAL_DIR")?.toKString()?.let { directory ->
                 write("$directory/openapi.json", document.toString())
                 write("$directory/port", server.port.toString())

@@ -17,4 +17,5 @@ annotation class ModuleRouteDeclaration(
     val freshAuth: Boolean,
     val capabilities: Array<String>,
     val origin: String,
+    val operationId: String = "",
 )

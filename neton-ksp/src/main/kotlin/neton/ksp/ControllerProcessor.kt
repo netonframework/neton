@@ -169,9 +169,9 @@ class ControllerProcessor(
                     f.parameters.mapNotNull { p ->
                         val type = p.type.resolve()
                         val name = type.declaration.qualifiedName?.asString() ?: return@mapNotNull null
-                        name.takeIf {
-                            it !in unboundTypes && !isUploadFileList(type) &&
-                                parameterBinding(p, it, placeholders, method).source == BindingSource.BODY
+                        type.takeIf {
+                            name !in unboundTypes && !isUploadFileList(type) &&
+                                parameterBinding(p, name, placeholders, method).source == BindingSource.BODY
                         }
                     }
                 }
@@ -226,7 +226,6 @@ class ControllerProcessor(
             // 收集 @Serializable 返回类型（用于 JSON 序列化）
             val serializableReturnImports = mutableSetOf<String>()
             var hasSerializableReturn = false
-            var hasNullableSerializableReturn = false
             controllers.forEach { c ->
                 c.getAllFunctions()
                     .filter { f -> f.annotations.any { it.routeMethod() != null } }
@@ -236,7 +235,6 @@ class ControllerProcessor(
                         if (expr != null) {
                             hasSerializableReturn = true
                             collectSerializableImports(rt, serializableReturnImports)
-                            if (rt.isMarkedNullable) hasNullableSerializableReturn = true
                         }
                     }
             }
@@ -245,16 +243,17 @@ class ControllerProcessor(
                 extraImports.add("kotlinx.serialization.json.Json")
                 // 基本类型 serializer 扩展函数（String.serializer() 等）
                 extraImports.add("kotlinx.serialization.builtins.serializer")
+                extraImports.add("kotlinx.serialization.builtins.nullable")
             }
             if (bodyParamTypes.isNotEmpty()) {
-                bodyParamTypes.forEach { extraImports.add(it) }
+                bodyParamTypes.forEach { type ->
+                    type.declaration.qualifiedName?.asString()?.let { extraImports.add(it) }
+                    collectSerializableImports(type, extraImports)
+                }
             }
             if (hasSerializableReturn) {
                 extraImports.add("neton.core.http.JsonContent")
                 serializableReturnImports.forEach { extraImports.add(it) }
-                if (hasNullableSerializableReturn) {
-                    extraImports.add("kotlinx.serialization.builtins.nullable")
-                }
             }
             // 统一写入去重后的 import
             extraImports.forEach { writer.write("import $it\n") }
@@ -518,6 +517,7 @@ ${
                 requireAuth = requireAuth,
                 freshAuth = freshAuth,
                 capabilities = if (websocket) listOf("PROTOCOL_UPGRADE") else emptyList(),
+                operationId = if (contractMetadata) function.explicitOperationId() else "",
                 origin = sourceOrigin(function, "$controllerName.$methodName"),
             ))
         }
@@ -764,12 +764,12 @@ ${
 
                         BindingSource.HEADER -> {
                             val h = actualParamName
-                            if (isNullable) "context.request.header(\"$h\")" else "context.request.header(\"$h\") ?: \"\""
+                            if (isNullable) "context.request.header(${kotlinString(h)})" else "context.request.header(${kotlinString(h)}) ?: \"\""
                         }
 
                         BindingSource.COOKIE -> {
                             val c = actualParamName
-                            if (isNullable) "context.request.cookie(\"$c\")?.value" else "(context.request.cookie(\"$c\")?.value ?: throw ValidationException(listOf(ValidationError.of(\"$c\", \"REQUIRED\"))))"
+                            if (isNullable) "context.request.cookie(${kotlinString(c)})?.value" else "(context.request.cookie(${kotlinString(c)})?.value ?: throw ValidationException(listOf(ValidationError.of(${kotlinString(c)}, \"REQUIRED\"))))"
                         }
 
                         else -> generateArgConversion(param, actualParamName, paramType, isNullable)
@@ -790,6 +790,7 @@ ${
     ): String {
         val docs = ControllerDocs(function, options["neton.doc.includeKDoc"] == "true")
         val placeholders = KeySourceResolver.placeholdersOf(path).toSet()
+        val keys = mutableSetOf<Pair<BindingSource, String>>()
         val parameters = mutableListOf<String>()
         var input: KSType? = null
         var unsupported: String? = if (dynamic) "cache or lock middleware" else null
@@ -802,6 +803,16 @@ ${
             }
             val binding = parameterBinding(param, name, placeholders, method)
             if (binding.source == BindingSource.BODY) input = type else {
+                val key = if (binding.source == BindingSource.HEADER) binding.name.lowercase() else binding.name
+                val problem = when {
+                    key.isBlank() -> "empty name"
+                    binding.source == BindingSource.PATH && key !in placeholders -> "missing placeholder"
+                    binding.source == BindingSource.QUERY && key in placeholders -> "shadowed by path"
+                    !keys.add(binding.source to key) -> "duplicate binding"
+                    else -> null
+                }
+                if (problem != null) logger.error(
+                    "NETON_DOC_BINDING: $problem ${binding.source} ${binding.name} on $method $path", param)
                 docs.parameter(param, type, if (param.hasDefault && !type.isMarkedNullable && type.arguments.isEmpty())
                     literalDefault(param, name, warn = false) else null)
                 parameters += "neton.core.http.ControllerWireParameter(${kotlinString(binding.source.name)}, " +
@@ -963,11 +974,12 @@ ${
     private fun canDescribeJsonCodec(type: KSType, path: Set<String> = emptySet()): Boolean {
         val declaration = type.declaration as? KSClassDeclaration ?: return false
         val name = declaration.qualifiedName?.asString() ?: return false
+        if (type.annotations.any { it.qualifiedName()?.startsWith("kotlinx.serialization.") == true }) return false
         if (name in setOf("kotlin.String", "kotlin.Boolean", "kotlin.Int", "kotlin.Long")) return true
         if (name in path || path.size >= 24) return false
         if (name == "kotlin.collections.List") return type.arguments.singleOrNull()?.type?.resolve()
             ?.let { canDescribeJsonCodec(it, path + name) } == true
-        if (type.arguments.isNotEmpty()) return false
+        if (type.arguments.any { it.type == null }) return false
         val source = declaration.containingFile ?: return false
         if ((Modifier.DATA !in declaration.modifiers && declaration.classKind != ClassKind.ENUM_CLASS) || source.annotations.any {
                 it.qualifiedName() in setOf("kotlinx.serialization.UseSerializers", "kotlinx.serialization.UseContextualSerialization")
@@ -994,8 +1006,15 @@ ${
         return constructor.parameters.all { parameter ->
             parameter.isVal && parameter.annotations.all { it.qualifiedName() in allowed }
         } && properties.all { property ->
-            property.annotations.all { it.qualifiedName() in allowed } &&
-                canDescribeJsonCodec(property.type.resolve(), path + name)
+            val member = if (declaration.typeParameters.isEmpty()) property.type.resolve()
+                else property.asMemberOf(type.makeNotNullable())
+            property.annotations.all { annotation ->
+                annotation.qualifiedName() in allowed ||
+                    (annotation.qualifiedName() == "kotlinx.serialization.Serializable" &&
+                        member.declaration.qualifiedName?.asString() == "kotlin.Long" &&
+                        (annotation.arguments.firstOrNull { it.name?.asString() == "with" }?.value as? KSType)
+                            ?.declaration?.qualifiedName?.asString() == "kotlinx.serialization.builtins.LongAsStringSerializer")
+            } && canDescribeJsonCodec(member, path + name)
         }
     }
 
@@ -1005,7 +1024,7 @@ ${
         paramType: String,
         isNullable: Boolean
     ): String {
-        val raw = "args.first(\"$actualParamName\") as? String"
+        val raw = "args.first(${kotlinString(actualParamName)}) as? String"
         val rawOrEmpty = "($raw ?: \"\")"
         val hasDefault = param.hasDefault
         val required = !isNullable && !hasDefault
@@ -1014,11 +1033,11 @@ ${
         val literal = if (hasDefault && !isNullable) literalDefault(param, paramType) else null
         fun fallback(zero: String) = literal ?: zero
         fun missingThrow() =
-            "throw ValidationException(listOf(ValidationError.of(\"$actualParamName\", \"REQUIRED\")))"
+            "throw ValidationException(listOf(ValidationError.of(${kotlinString(actualParamName)}, \"REQUIRED\")))"
 
         // 类型不符的字段码：INVALID_INTEGER / INVALID_NUMBER / INVALID_BOOLEAN / INVALID_VALUE（机器码，客户端翻译）
         fun typeThrow(code: String) =
-            "throw ValidationException(listOf(ValidationError.of(\"$actualParamName\", \"$code\")))"
+            "throw ValidationException(listOf(ValidationError.of(${kotlinString(actualParamName)}, \"$code\")))"
         return when (paramType) {
             "kotlin.collections.List" -> {
                 val elemType = param.type.element?.typeArguments?.firstOrNull()?.type?.resolve()?.toString()
@@ -1037,7 +1056,7 @@ ${
                     "Boolean" -> "ParamConverters.parseBoolean(s) ?: ${typeThrow(typeMsg)}"
                     else -> null
                 }
-                val rawList = "args.all(\"$actualParamName\")"
+                val rawList = "args.all(${kotlinString(actualParamName)})"
                 if (parseExpr == null) {
                     // List<String> or unsupported: no parse, no fail-fast
                     if (isNullable) "($rawList ?: null)" else if (required) "run { val _raw = $rawList; if (_raw == null) ${missingThrow()}; _raw }" else "($rawList ?: emptyList())"
@@ -1320,6 +1339,9 @@ ${
      * 对于 UserVO 生成: UserVO.serializer()
      * 对于 List<UserVO> 生成: kotlinx.serialization.builtins.ListSerializer(UserVO.serializer())
      */
+    private fun argumentSerializer(type: KSType): String? =
+        buildSerializerExpression(type)?.let { if (type.isMarkedNullable) "$it.nullable" else it }
+
     private fun buildSerializerExpression(type: KSType): String? {
         val decl = type.declaration
         val qn = (decl as? KSClassDeclaration)?.qualifiedName?.asString() ?: return null
@@ -1340,7 +1362,7 @@ ${
         // List/Set 等集合
         if (qn == "kotlin.collections.List" || qn == "kotlin.collections.MutableList") {
             val elemType = type.arguments.firstOrNull()?.type?.resolve() ?: return null
-            val elemSerializer = buildSerializerExpression(elemType) ?: return null
+            val elemSerializer = argumentSerializer(elemType) ?: return null
             return "kotlinx.serialization.builtins.ListSerializer($elemSerializer)"
         }
 
@@ -1348,8 +1370,8 @@ ${
         if (qn == "kotlin.collections.Map" || qn == "kotlin.collections.MutableMap") {
             val keyType = type.arguments.getOrNull(0)?.type?.resolve() ?: return null
             val valType = type.arguments.getOrNull(1)?.type?.resolve() ?: return null
-            val keySerializer = buildSerializerExpression(keyType) ?: return null
-            val valSerializer = buildSerializerExpression(valType) ?: return null
+            val keySerializer = argumentSerializer(keyType) ?: return null
+            val valSerializer = argumentSerializer(valType) ?: return null
             return "kotlinx.serialization.builtins.MapSerializer($keySerializer, $valSerializer)"
         }
 
@@ -1361,7 +1383,7 @@ ${
         } else {
             val argSerializers = typeArgs.mapNotNull { arg ->
                 val argType = arg.type?.resolve() ?: return@mapNotNull null
-                buildSerializerExpression(argType)
+                argumentSerializer(argType)
             }
             if (argSerializers.size != typeArgs.size) return null
             "$simpleName.serializer(${argSerializers.joinToString(", ")})"

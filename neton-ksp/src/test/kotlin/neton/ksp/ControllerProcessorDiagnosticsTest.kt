@@ -148,7 +148,11 @@ class ControllerProcessorDiagnosticsTest {
         )
         val compilation = KotlinCompilation().apply {
             sources = listOf(httpAnnotations, cacheAnnotations, lockAnnotation, websocketApi,
-                SourceFile.kotlin("Serializable.kt", "package kotlinx.serialization; annotation class Serializable"),
+                SourceFile.kotlin("Serializable.kt", """
+                    package kotlinx.serialization
+                    interface KSerializer
+                    annotation class Serializable(val with: kotlin.reflect.KClass<*> = KSerializer::class)
+                """.trimIndent()),
                 SourceFile.kotlin("Docs.kt", "package neton.doc.annotations; annotation class ApiOperation(val id: String)"),
                 SourceFile.kotlin("ForeignAnnotations.kt", """
                     package foreign
@@ -209,6 +213,26 @@ class ControllerProcessorDiagnosticsTest {
         assertContains(compiled.generatedSource, "FixtureRouteInitializer.initialize(ctx)")
         assertContains(compiled.generatedSource, "registerContractRoutes")
         assertContains(compiled.generatedSource, "LaterDto.serializer()")
+    }
+
+    @Test fun unverifiedPropertyCodecDoesNotInheritTheLongSchema() {
+        val compiled = compile("""
+            object OtherCodec
+            @kotlinx.serialization.Serializable
+            data class Wrapped(@kotlinx.serialization.Serializable(with = OtherCodec::class) val value: Long)
+            @Get("/wrapped") fun wrapped(): Wrapped = Wrapped(7L)
+        """, late = true)
+        assertContains(compiled.generatedSource, "unverified response serializer")
+    }
+
+    @Test fun ambiguousBindingsAreRejectedAtTheirSource() {
+        val result = compile("""
+            @Get("/x") fun a(@QueryParam("ref") x: Long, @QueryParam("ref") y: Long) = x
+            @Get("/y/{id}") fun b(@PathVariable("other") id: Long) = id
+            @Get("/z/{id}") fun c(@QueryParam("id") key: Long) = key
+        """, late = true).result
+        for (reason in listOf("duplicate binding QUERY ref", "missing placeholder PATH other", "shadowed by path QUERY id"))
+            assertContains(result.messages, "NETON_DOC_BINDING: $reason")
     }
 
     @Test fun duplicateIdsAndConflictingSecurityPointAtHandlers() {

@@ -67,7 +67,8 @@ internal class ControllerDocs(private val function: KSFunctionDeclaration, priva
             val child = "$path/" + alias.replace("~", "~0").replace("/", "~1")
             val item = field(listOf(param, prop), cls.fieldText(key).ifBlank { prop.mainText() })
             if (item != null) fields[child] = item
-            model(prop.type.resolve(), child, seen + name)
+            val member = if (cls.typeParameters.isEmpty()) prop.type.resolve() else prop.asMemberOf(type.makeNotNullable())
+            model(member, child, seen + name)
         }
     }
 

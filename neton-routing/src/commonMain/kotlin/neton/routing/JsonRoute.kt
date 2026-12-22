@@ -29,3 +29,27 @@ fun <T : Any> RequestEngine.getJson(path: String, serializer: KSerializer<T>, ha
             JsonContent(responseJson.encodeToString(serializer, handler()))
     }))
 }
+
+/** Bind exactly one required String path segment using the router's decoded arguments. */
+fun <T : Any> RequestEngine.getJson(
+    path: String,
+    pathParameter: String,
+    serializer: KSerializer<T>,
+    handler: suspend (String) -> T,
+) {
+    val segments = path.split('/')
+    val token = "{$pathParameter}"
+    require(path.startsWith('/') && pathParameter.matches(Regex("[A-Za-z_][A-Za-z0-9_]*")) &&
+        segments.count { it == token } == 1 && segments.all { it == token || it.none { c -> c in "{}*?#" } }) {
+        "NETON_OPENAPI_BINDING: expected exactly one $token segment in $path"
+    }
+    val parameter = neton.core.http.ControllerWireParameter("PATH", pathParameter, "kotlin.String", false, false)
+    registerRoute(RouteDefinition(path, HttpMethod.GET, object : RouteHandler, ControllerWireMetadata {
+        override fun wireMetadata() = ControllerWire(listOf(parameter), null, null, null, serializer.descriptor, null)
+
+        override suspend fun invoke(context: HttpContext, args: HandlerArgs): JsonContent {
+            val value = requireNotNull(args.first(pathParameter) as? String)
+            return JsonContent(responseJson.encodeToString(serializer, handler(value)))
+        }
+    }))
+}
