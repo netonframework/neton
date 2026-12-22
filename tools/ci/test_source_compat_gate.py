@@ -1,10 +1,10 @@
 import unittest
 
-from source_compat_gate import matches
+from source_compat_gate import consumer_task, matches
 
 
 class ConsumerTckTest(unittest.TestCase):
-    task = ":examples:api-compat:compileKotlinMacosArm64"
+    task = consumer_task("macosArm64")
     error = "e: file:///work/cases/internal/Consumer.kt:2:53 This is an internal Neton API"
 
     def test_requires_executed_task(self):

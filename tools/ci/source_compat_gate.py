@@ -13,6 +13,10 @@ CASES = {"stable": None, "opt-in": None, "internal": "internal Neton API",
          "legacy-websocket": "Unresolved reference 'ws'",
          "global-identity": "Unresolved reference 'currentUser'"}
 
+def consumer_task(target):
+    return ":examples:api-compat:compileKotlin" + target[0].upper() + target[1:]
+
+
 def matches(task, case, code, log):
     expected = CASES[case]
     lines = log.replace("\\", "/").splitlines()
@@ -31,7 +35,7 @@ def main():
     root = Path(__file__).resolve().parents[2]
     output = root / "build/source-compat" / target
     output.mkdir(parents=True, exist_ok=True)
-    task = ":examples:api-compat:compileKotlin" + target[0].upper() + target[1:]
+    task = consumer_task(target)
     baseline = json.loads(Path(__file__).with_name("consumer-baseline.json").read_text())
     compiler = re.search(r'^kotlin = "([^"]+)"', (root / "gradle/libs.versions.toml").read_text(), re.M)[1]
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
