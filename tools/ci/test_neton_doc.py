@@ -20,6 +20,11 @@ class DocPackagingTest(unittest.TestCase):
             source.write_text('{"openapi":"3.2.1","info":{"title":"Test","version":"1"},"paths":{}}\n[]')
             report = package_doc(source, target, source)
             self.assertEqual(report, verify_package(target))
+            inventory = target / "independent.json"
+            inventory.write_text("[]")
+            checked = package_doc(source, target, source, inventory=inventory)
+            self.assertEqual(len(checked["inventorySha256"]), 64)
+            self.assertEqual(checked, verify_package(target))
             for name in PUBLIC_FILES:
                 path = target / "public" / name
                 original = path.read_bytes()
@@ -39,6 +44,23 @@ class DocPackagingTest(unittest.TestCase):
             self.assertFalse((target / "report.json").exists())
             with self.assertRaises(FileNotFoundError):
                 verify_package(target)
+
+    def test_independent_inventory_detects_omissions_and_exposure_drift(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            inventory, source = root / "routes", root / "source"
+            hidden = dict(method="GET", path="/internal", excluded="private")
+            public = dict(method="GET", path="/orders")
+            document = dict(openapi="3.2.1", info=dict(title="Test", version="1"), paths={})
+            source.write_text(json.dumps(document) + "\n" + json.dumps([hidden]))
+            for routes, error in [([hidden, public], "missing=.*orders"), ([], "extra=.*internal"),
+                                  ([dict(hidden, excluded="other")], "changed=.*internal"),
+                                  ([hidden, hidden], "duplicate"), ([dict(hidden, excluded=" ")], "invalid")]:
+                inventory.write_text(json.dumps(routes))
+                (root / "report.json").write_text("stale")
+                with self.assertRaisesRegex(ValueError, error):
+                    package_doc(source, root, inventory=inventory)
+                self.assertFalse((root / "report.json").exists())
 
     def test_description_changes_only_document(self):
         schema = {"properties": {"description": {"type": "string", "example": "A"}}}

@@ -105,14 +105,33 @@ def verify_package(target):
     return report
 
 
-def package_doc(source, target, archive=None, baseline=None):
+def route_index(routes):
+    if not isinstance(routes, list):
+        raise ValueError("expected route array")
+    index = {}
+    for route in routes:
+        if not isinstance(route, dict) or set(route) - {"method", "path", "excluded"}:
+            raise ValueError("invalid route entry")
+        method, path = route.get("method"), route.get("path")
+        reason = route.get("excluded")
+        if (not isinstance(method, str) or not method.isupper() or
+                not isinstance(path, str) or not path.startswith("/") or
+                ("excluded" in route and (not isinstance(reason, str) or not reason.strip()))):
+            raise ValueError("invalid route fields")
+        if (method, path) in index:
+            raise ValueError("duplicate route in coverage")
+        index[method, path] = reason
+    return index
+
+
+def package_doc(source, target, archive=None, baseline=None, *, inventory=None):
     # A stale report must not certify a failed run, even if parsing fails before the first write.
     target.mkdir(parents=True, exist_ok=True)
     marker = target / "report.json"
     marker.unlink(missing_ok=True)
     with tempfile.TemporaryDirectory(dir=target) as folder:
         stage = Path(folder)
-        report = build_doc(source, stage, archive, baseline)
+        report = build_doc(source, stage, archive, baseline, inventory)
         public = target / "public"
         if public.is_symlink() or (public / "doc-assets").is_symlink():
             raise ValueError("invalid public directory")
@@ -125,22 +144,33 @@ def package_doc(source, target, archive=None, baseline=None):
     return report
 
 
-def build_doc(source, target, archive, baseline):
+def build_doc(source, target, archive, baseline, inventory=None):
     if source.stat().st_size > 2 * LIMIT + 4:
         raise ValueError("export exceeds limit")
     raw, ledger = source.read_bytes().splitlines()
     document = parse_document(raw)
     coverage = json.loads(ledger, object_pairs_hook=unique)
     operations = {(method.upper(), path) for path, item in document["paths"].items() for method in item}
-    keys = {(route["method"], route["path"]) for route in coverage}
-    exposed = {(route["method"], route["path"]) for route in coverage if not route.get("excluded")}
-    if len(keys) != len(coverage) or operations != exposed:
+    actual = route_index(coverage)
+    if operations != {key for key, reason in actual.items() if reason is None}:
         raise ValueError("inconsistent route coverage")
+    if inventory is not None:
+        if inventory.stat().st_size > LIMIT:
+            raise ValueError("route inventory exceeds limit")
+        snapshot = inventory.read_bytes()
+        expected = route_index(json.loads(snapshot, object_pairs_hook=unique))
+        if actual != expected:
+            missing = sorted(expected.keys() - actual.keys())
+            extra = sorted(actual.keys() - expected.keys())
+            changed = sorted(k for k in expected.keys() & actual.keys() if expected[k] != actual[k])
+            raise ValueError(f"NETON_DOC_INVENTORY: missing={missing[:10]} extra={extra[:10]} changed={changed[:10]}")
     previous = parse_document(baseline.read_bytes()) if baseline else None
     status = "no-baseline" if previous is None else (
         "unchanged" if signature(previous) == signature(document) else "review-required")
     report = dict(compatibility=status, runtimeSha256=signature(document), openapiSha256=digest(raw),
                   scalar=SCALAR, scalarArchiveSha256=SHA256, coverage=coverage)
+    if inventory is not None:
+        report["inventorySha256"] = digest(snapshot)
     if previous is not None:
         report["changes"] = changed_surfaces(previous, document)
     public = target / "public"
@@ -166,6 +196,7 @@ if __name__ == "__main__":
     parser.add_argument("target", type=Path)
     parser.add_argument("--archive", type=Path)
     parser.add_argument("--baseline", type=Path)
+    parser.add_argument("--inventory", type=Path, help="independent mounted route JSON including exclusions")
     args = parser.parse_args()
-    package_doc(args.source, args.target, args.archive, args.baseline)
+    package_doc(args.source, args.target, args.archive, args.baseline, inventory=args.inventory)
     verify_package(args.target)

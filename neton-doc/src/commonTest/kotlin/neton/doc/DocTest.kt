@@ -74,6 +74,24 @@ class DocTest {
         assertFails { export(module(docs = empty.copy(description = "<script>alert(1)</script>"))) }
     }
 
+    @Test fun requiredCookieCanRejectButAbsentHeadersAndOptionalCookiesCannot() {
+        val docs = empty.copy(
+            parameters = listOf(WireParameterInfo(WireFieldInfo("", ""), null, null)),
+            responses = listOf(WireResponseInfo(400, "missing view", null)),
+        )
+        val cookie = ControllerWireParameter("COOKIE", "view", "kotlin.String", false, false)
+        val response = export(module(docs = docs, params = listOf(cookie))).document
+            .getValue("paths").jsonObject.getValue("/orders").jsonObject.getValue("get").jsonObject
+        assertTrue("400" in response.getValue("responses").jsonObject)
+        for (invalid in listOf(cookie.copy(nullable = true), cookie.copy(source = "HEADER"))) {
+            assertContains(assertFails { export(module(docs = docs, params = listOf(invalid))) }.message.orEmpty(),
+                "NETON_DOC_UNVERIFIED")
+        }
+        assertContains(assertFails {
+            export(module(docs = docs, params = listOf(cookie.copy(hasDefault = true))))
+        }.message.orEmpty(), "NETON_OPENAPI_BINDING")
+    }
+
     @Test fun emptyAndFullyExcludedHaveDifferentCoverage() {
         val emptyExport = export()
         val hidden = export(module(docs = empty.copy(hidden = "operational")))

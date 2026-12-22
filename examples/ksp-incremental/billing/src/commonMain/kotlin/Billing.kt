@@ -33,6 +33,9 @@ class BillingContractController {
     @Get("/{id}")
     fun receipt(id: String): ReceiptView = ReceiptView(id)
 
+    @Get("/region/{region}/{id}")
+    fun regional(region: String, id: String): ReceiptView = ReceiptView("$region/$id")
+
     @Get("/history/page")
     fun history(@neton.core.annotations.Query("ref_id") ref: Long): ReceiptPage<ReceiptView?> =
         ReceiptPage(listOf(ReceiptView(ref.toString()), null), ref)

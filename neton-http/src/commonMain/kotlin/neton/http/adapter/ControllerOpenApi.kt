@@ -87,7 +87,7 @@ internal fun controllerOpenApiOperation(
     }
     val overrides = docs?.responses.orEmpty()
     val canReject = wire.requestBounds?.isNotEmpty() == true || wire.parameters.any {
-        (it.source == "QUERY" || (it.source == "PATH" && it.type != "kotlin.String")) && !it.nullable && !it.hasDefault
+        (it.source == "QUERY" || it.source == "COOKIE" || (it.source == "PATH" && it.type != "kotlin.String")) && !it.nullable && !it.hasDefault
     }
     check(overrides.distinctBy { it.status }.size == overrides.size && overrides.all {
         it.description.isNotBlank() && (it.status == 200 ||

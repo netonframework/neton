@@ -4,6 +4,7 @@ import kotlinx.serialization.KSerializer
 import kotlinx.serialization.json.Json
 import neton.core.http.ControllerWire
 import neton.core.http.ControllerWireMetadata
+import neton.core.http.ControllerWireParameter
 import neton.core.http.HandlerArgs
 import neton.core.http.HttpContext
 import neton.core.http.HttpMethod
@@ -37,19 +38,41 @@ fun <T : Any> RequestEngine.getJson(
     serializer: KSerializer<T>,
     handler: suspend (String) -> T,
 ) {
-    val segments = path.split('/')
-    val token = "{$pathParameter}"
-    require(path.startsWith('/') && pathParameter.matches(Regex("[A-Za-z_][A-Za-z0-9_]*")) &&
-        segments.count { it == token } == 1 && segments.all { it == token || it.none { c -> c in "{}*?#" } }) {
-        "NETON_OPENAPI_BINDING: expected exactly one $token segment in $path"
+    registerPathJson(path, listOf(pathParameter), serializer) { args ->
+        handler(requireNotNull(args.first(pathParameter) as? String))
     }
-    val parameter = neton.core.http.ControllerWireParameter("PATH", pathParameter, "kotlin.String", false, false)
-    registerRoute(RouteDefinition(path, HttpMethod.GET, object : RouteHandler, ControllerWireMetadata {
-        override fun wireMetadata() = ControllerWire(listOf(parameter), null, null, null, serializer.descriptor, null)
+}
 
-        override suspend fun invoke(context: HttpContext, args: HandlerArgs): JsonContent {
-            val value = requireNotNull(args.first(pathParameter) as? String)
-            return JsonContent(responseJson.encodeToString(serializer, handler(value)))
-        }
+/** Named required String segments. No query fallback or unlisted placeholders. */
+fun <T : Any> RequestEngine.getJson(
+    path: String,
+    pathParameters: List<String>,
+    serializer: KSerializer<T>,
+    handler: suspend (Map<String, String>) -> T,
+) {
+    val names = pathParameters.toList()
+    registerPathJson(path, names, serializer) { args ->
+        handler(names.associateWith { requireNotNull(args.first(it) as? String) })
+    }
+}
+
+private fun <T : Any> RequestEngine.registerPathJson(
+    path: String,
+    names: List<String>,
+    serializer: KSerializer<T>,
+    handler: suspend (HandlerArgs) -> T,
+) {
+    val identifier = Regex("[A-Za-z_][A-Za-z0-9_]*")
+    val dynamic = path.split('/').filter { segment -> segment.any { it in "{}*?#" } }
+    require(path.startsWith('/') && names.isNotEmpty() && names.distinct().size == names.size &&
+        names.all(identifier::matches) && dynamic == names.map { "{$it}" }) {
+        "NETON_OPENAPI_BINDING: expected unique path segments $names in order in $path"
+    }
+    val parameters = names.map { ControllerWireParameter("PATH", it, "kotlin.String", false, false) }
+    registerRoute(RouteDefinition(path, HttpMethod.GET, object : RouteHandler, ControllerWireMetadata {
+        override fun wireMetadata() = ControllerWire(parameters, null, null, null, serializer.descriptor, null)
+
+        override suspend fun invoke(context: HttpContext, args: HandlerArgs): JsonContent =
+            JsonContent(responseJson.encodeToString(serializer, handler(args)))
     }))
 }

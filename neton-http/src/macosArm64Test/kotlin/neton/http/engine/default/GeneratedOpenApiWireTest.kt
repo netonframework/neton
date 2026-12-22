@@ -45,14 +45,32 @@ class GeneratedOpenApiWireTest {
         kotlin.test.assertFailsWith<IllegalArgumentException> {
             engine.getJson("/billing/{id}", "other", ReceiptView.serializer()) { ReceiptView(it) }
         }
-        val generated = contractRoutes(listOf(BillingModuleManifest)).filter {
-            it.pattern.trimEnd('/') in setOf("/billing", "/billing/{id}") && it.method == neton.core.http.HttpMethod.GET
+        val names = mutableListOf("region", "id")
+        engine.getJson("/billing/region/{region}/{id}", names, ReceiptView.serializer()) {
+            ReceiptView(it.getValue("region") + "/" + it.getValue("id"))
         }
-        assertEquals(2, generated.size)
+        names.clear()
+        for (invalid in listOf(names, listOf("id", "region"), listOf("region"), listOf("id", "id"))) {
+            kotlin.test.assertFailsWith<IllegalArgumentException> {
+                engine.getJson("/billing/region/{region}/{id}", invalid, ReceiptView.serializer()) { error("registration") }
+            }
+        }
+        val generated = contractRoutes(listOf(BillingModuleManifest)).filter {
+            it.pattern.trimEnd('/') in setOf("/billing", "/billing/{id}", "/billing/region/{region}/{id}") && it.method == neton.core.http.HttpMethod.GET
+        }
+        assertEquals(3, generated.size)
         assertEquals(assembleOpenApiRoutes("Billing", "1", generated, profile),
             assembleOpenApiRoutes("Billing", "1", typed, profile))
         val server = startServer(typed)
         try {
+            val regional = RawClient(server.port)
+            try {
+                regional.send("GET /billing/region/eu/25?id=other HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                val data = Json.parseToJsonElement(regional.readResponse().text).jsonObject.field("data")
+                assertEquals(JsonPrimitive("eu/25"), data["receipt_id"])
+            } finally {
+                regional.close()
+            }
             val pathClient = RawClient(server.port)
             try {
                 pathClient.send("GET /billing/abc HTTP/1.1\r\nHost: localhost\r\n\r\n")
@@ -94,6 +112,8 @@ class GeneratedOpenApiWireTest {
             ConfiguredRouteGroups(emptySet()), RouteGroupMounts(emptyMap()), RouteGroupSecurityConfigs(emptyMap()),
             securityEnabled = false,
         ))
+        assertEquals(registered.map { it.method to it.pattern }.sortedBy { it.second },
+            contractRoutes(listOf(buildOnly)).map { it.method to it.pattern }.sortedBy { it.second })
         val post = document.field("paths").field("/billing").field("post")
         val request = post.field("requestBody").field("content").field("application/json").field("schema")
         assertEquals(JsonPrimitive(1), request.field("properties").field("count")["minimum"])
