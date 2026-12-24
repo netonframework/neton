@@ -20,7 +20,7 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           repository: zoujiaqing/retcd
-          ref: 4349b97d22c8fd3717e83cd4d1d82a3ab5b06c05
+          ref: 68ba724c6eb215076ea32b16ddf7494c3f63460a
           path: build/retcd
           persist-credentials: false
       - uses: actions/setup-java@v6.3.0

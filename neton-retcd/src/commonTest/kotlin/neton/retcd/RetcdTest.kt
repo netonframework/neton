@@ -171,6 +171,12 @@ private suspend fun exercise(mode: String, port: Int) {
         assertFalse(failure is RetcdException || failure is CancellationException)
         val token = login(roots)
         withRetcdTls("test", host, port, roots, token) { client ->
+            if (host != "127.0.0.1" && host != "::1") {
+                val denied = assertFailsWith<RetcdException> {
+                    client.call("auth.disable", buildJsonObject {})
+                }
+                assertEquals(7, denied.code)
+            }
             val source = client.config("orders")
             assertEquals("v3", source.currentRelease())
             assertTrue(client.publish("orders", "v3", "v4", mapOf("orders.conf" to "limit = 18")))
