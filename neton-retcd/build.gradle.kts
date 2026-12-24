@@ -20,6 +20,8 @@ kotlin {
                 implementation(libs.kotlinx.coroutines.core)
                 implementation(libs.kotlinx.serialization.json)
                 implementation("com.netonstream:io:0.5.0")
+                implementation("com.netonstream:tls:0.4.0")
+                implementation("com.netonstream:openssl:4.1.0-1")
                 implementation("com.netonstream:msgtrans:0.5.1")
             }
         }

@@ -13,6 +13,10 @@ class RetcdTest {
     @Test fun interop() = runBlocking<Unit> {
         if (getEnv("NETON_RETCD_DISPOSABLE") != "1") return@runBlocking
         val port = getEnv("NETON_RETCD_PORT")?.toInt() ?: return@runBlocking
+        getEnv("NETON_RETCD_MODE")?.let { mode ->
+            withTimeout(25000) { exercise(mode, port) }
+            return@runBlocking
+        }
         withTimeout(30000) {
             withRetcd("test", port) { writer ->
                 withRetcd("test", port) read@{ reader ->
@@ -135,7 +139,7 @@ private fun runtime(writer: RetcdClient, reader: RetcdClient, watch: RetcdClient
 private suspend fun verifyAuth(admin: RetcdClient, port: Int) {
     val credentials = buildJsonObject {
         put("name", "root")
-        put("password", "disposable-fixture-only")
+        put("password", requireNotNull(getEnv("NETON_RETCD_TEST_PASSWORD")))
     }
     admin.call("auth.role.add", buildJsonObject { put("name", "root") })
     admin.call("auth.user.add", credentials)
@@ -149,5 +153,55 @@ private suspend fun verifyAuth(admin: RetcdClient, port: Int) {
     val token = admin.call("auth.authenticate", credentials).getValue("token").jsonPrimitive.content
     withRetcd("test", port, token) { client ->
         assertEquals("v3", client.config("orders").currentRelease())
+    }
+}
+
+private suspend fun exercise(mode: String, port: Int) {
+    if (mode == "tls") {
+        val host = requireNotNull(getEnv("NETON_RETCD_HOST"))
+        val roots = requireNotNull(getEnv("NETON_RETCD_CA")).encodeToByteArray()
+        val wrong = requireNotNull(getEnv("NETON_RETCD_WRONG_CA")).encodeToByteArray()
+        suspend fun login(ca: ByteArray) = withRetcdTls("test", host, port, ca) { client ->
+            client.call("auth.authenticate", buildJsonObject {
+                put("name", "root")
+                put("password", requireNotNull(getEnv("NETON_RETCD_TEST_PASSWORD")))
+            }).getValue("token").jsonPrimitive.content
+        }
+        val failure = assertFails { login(wrong) }
+        assertFalse(failure is RetcdException || failure is CancellationException)
+        val token = login(roots)
+        withRetcdTls("test", host, port, roots, token) { client ->
+            val source = client.config("orders")
+            assertEquals("v3", source.currentRelease())
+            assertTrue(client.publish("orders", "v3", "v4", mapOf("orders.conf" to "limit = 18")))
+            assertEquals("v4", source.currentRelease())
+        }
+        println("RETCD_TLS_OK")
+        return
+    }
+    withRetcd("cluster", port) { client ->
+        val status = client.call("maintenance.status", buildJsonObject {})
+        val id = status.getValue("header").jsonObject.getValue("member_id").jsonPrimitive.content
+        val leader = status["leader"]?.jsonPrimitive?.content ?: "0"
+        println("RETCD_NODE $id $leader")
+        when (mode) {
+            "status" -> return@withRetcd
+            "create", "update" -> {
+                assertEquals(id, leader)
+                val next = if (mode == "create") "a" else "b"
+                assertTrue(client.publish("catalog", if (mode == "create") null else "a",
+                    next, mapOf("catalog.conf" to "value = \"$next\"")))
+            }
+            "read" -> {
+                val result = client.call("kv.range", buildJsonObject {
+                    put("key", "/neton/cluster/config/catalog/current".encoded())
+                    put("serializable", true)
+                })
+                assertEquals("b".encoded(), result.getValue("kvs").jsonArray.single()
+                    .jsonObject.getValue("value").jsonPrimitive.content)
+            }
+            else -> error("unknown fixture mode")
+        }
+        println("RETCD_CLUSTER_OK")
     }
 }

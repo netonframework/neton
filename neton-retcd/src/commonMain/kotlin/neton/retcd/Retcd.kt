@@ -6,6 +6,11 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.*
+import msgtrans.transport.ClientTransport
+import msgtrans.transport.TcpClientTransport
+import neton.openssl.TlsContext
+import neton.tls.peerIdentityOf
+import neton.tls.tlsConnect
 import msgtrans.transport.Connection
 import msgtrans.transport.Transport
 import neton.core.config.ExternalConfigSource
@@ -28,6 +33,37 @@ suspend fun <T> withRetcd(
     port: Int = 2379,
     token: String? = null,
     block: suspend (RetcdClient) -> T,
+): T = session(namespace, port, token, TcpClientTransport("127.0.0.1", port), block)
+
+/** TLS-only access. Verify the host against the certificate SAN and the caller's PEM roots. */
+suspend fun <T> withRetcdTls(
+    namespace: String,
+    host: String,
+    port: Int,
+    trustRootsPem: ByteArray,
+    token: String? = null,
+    block: suspend (RetcdClient) -> T,
+): T {
+    require(host.isNotBlank() && trustRootsPem.isNotEmpty())
+    val identity = peerIdentityOf(host)
+    val tls = TlsContext(server = false, trustRootsPem = trustRootsPem)
+    try {
+        val transport = object : ClientTransport {
+            override suspend fun open() = tlsConnect(neton.io.net.connect(host, port), tls, identity)
+        }
+        return session(namespace, port, token, transport, block)
+    } finally {
+        tls.close()
+    }
+}
+
+@OptIn(DelicateCoroutinesApi::class, ExperimentalCoroutinesApi::class)
+private suspend fun <T> session(
+    namespace: String,
+    port: Int,
+    token: String?,
+    transport: ClientTransport,
+    block: suspend (RetcdClient) -> T,
 ): T = coroutineScope {
     val root = "/neton/${segment(namespace)}"
     require(port in 1..65535)
@@ -36,7 +72,7 @@ suspend fun <T> withRetcd(
     newSingleThreadContext("retcd-io").use { dispatcher ->
         val worker = launch(dispatcher) {
             neton.io.net.runReactor {
-                val link = Link(this, port)
+                val link = Link(this, transport)
                 ready.complete(link)
                 try {
                     stop.await()
@@ -58,7 +94,7 @@ suspend fun <T> withRetcd(
 }
 
 /** Connection creation belongs to the reactor. Only the next operation may reconnect. */
-internal class Link(private val scope: CoroutineScope, private val port: Int) {
+internal class Link(private val scope: CoroutineScope, private val transport: ClientTransport) {
     private val lock = Mutex()
     private var current: Connection? = null
     private var closed = false
@@ -68,7 +104,7 @@ internal class Link(private val scope: CoroutineScope, private val port: Int) {
             check(!closed)
             current ?: withContext(scope.coroutineContext.minusKey(Job)) {
                 withTimeoutOrNull(5000) {
-                    Transport.connect(scope, "127.0.0.1", port).also { current = it }
+                    Transport.connect(scope, transport).also { current = it }
                 } ?: throw RetcdException(4)
             }
         }

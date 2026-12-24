@@ -25,3 +25,4 @@ final class neton.retcd/RetcdException : kotlin/Exception { // neton.retcd/Retcd
 }
 
 final suspend fun <#A: kotlin/Any?> neton.retcd/withRetcd(kotlin/String, kotlin/Int = ..., kotlin/String? = ..., kotlin.coroutines/SuspendFunction1<neton.retcd/RetcdClient, #A>): #A // neton.retcd/withRetcd|withRetcd(kotlin.String;kotlin.Int;kotlin.String?;kotlin.coroutines.SuspendFunction1<neton.retcd.RetcdClient,0:0>){0§<kotlin.Any?>}[0]
+final suspend fun <#A: kotlin/Any?> neton.retcd/withRetcdTls(kotlin/String, kotlin/String, kotlin/Int, kotlin/ByteArray, kotlin/String? = ..., kotlin.coroutines/SuspendFunction1<neton.retcd/RetcdClient, #A>): #A // neton.retcd/withRetcdTls|withRetcdTls(kotlin.String;kotlin.String;kotlin.Int;kotlin.ByteArray;kotlin.String?;kotlin.coroutines.SuspendFunction1<neton.retcd.RetcdClient,0:0>){0§<kotlin.Any?>}[0]
