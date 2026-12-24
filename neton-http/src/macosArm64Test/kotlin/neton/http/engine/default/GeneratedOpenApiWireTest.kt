@@ -126,6 +126,9 @@ class GeneratedOpenApiWireTest {
             .field("properties").field("data").field("properties")
         assertEquals(JsonPrimitive("string"), page.field("next_id")["type"])
         assertEquals(JsonPrimitive("array"), page.field("rows")["type"])
+        val value = page.field("byId").field("additionalProperties")
+        assertEquals(Json.parseToJsonElement("""["object","null"]"""), value["type"])
+        assertEquals(JsonPrimitive("string"), value.field("properties").field("receipt_id")["type"])
         val group = page.field("groups").field("items")
         assertEquals(JsonPrimitive("array"), group["type"])
         assertEquals(Json.parseToJsonElement("""["object","null"]"""), group.field("items")["type"])
@@ -139,6 +142,7 @@ class GeneratedOpenApiWireTest {
                     assertEquals(status, received.status, received.text)
                     if (status == 200) {
                         val data = Json.parseToJsonElement(received.text).jsonObject.field("data")
+                        assertEquals(Json.parseToJsonElement("""{"hit":{"receipt_id":"9007199254740993","count":0},"miss":null}"""), data["byId"])
                         assertEquals(JsonPrimitive("9007199254740993"), data["next_id"])
                         assertEquals(Json.parseToJsonElement("[[null],[]]"), data["groups"])
                         assertEquals(Json.parseToJsonElement("""[{"receipt_id":"9007199254740993","count":0},null]"""), data["rows"])

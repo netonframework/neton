@@ -139,7 +139,7 @@ private fun controllerJsonSchema(
         PrimitiveKind.STRING -> "string"
         PrimitiveKind.BOOLEAN -> "boolean"
         PrimitiveKind.INT, PrimitiveKind.LONG -> "integer"
-        StructureKind.CLASS -> "object"
+        StructureKind.CLASS, StructureKind.MAP -> "object"
         StructureKind.LIST -> "array"
         SerialKind.ENUM -> "string"
         else -> error("NETON_OPENAPI_CODEC: unsupported descriptor kind ${descriptor.kind}")
@@ -154,6 +154,12 @@ private fun controllerJsonSchema(
         }))
     }
     when (descriptor.kind) {
+        StructureKind.MAP -> {
+            val key = descriptor.getElementDescriptor(0)
+            check(key.kind == PrimitiveKind.STRING && !key.isNullable) { "NETON_OPENAPI_CODEC: expected String map key" }
+            put("additionalProperties", controllerJsonSchema(descriptor.getElementDescriptor(1), output,
+                depth = depth + 1, fields = fields, path = "$path/*"))
+        }
         StructureKind.LIST -> put("items", controllerJsonSchema(descriptor.getElementDescriptor(0), output,
             depth = depth + 1, fields = fields, path = "$path/*"))
         SerialKind.ENUM -> {

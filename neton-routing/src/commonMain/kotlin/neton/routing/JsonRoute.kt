@@ -20,15 +20,19 @@ private val responseJson = Json { encodeDefaults = true }
  * offline contract. Register the same route function on the contract contributor.
  */
 fun <T : Any> RequestEngine.getJson(path: String, serializer: KSerializer<T>, handler: suspend () -> T) {
+    registerRoute(staticJsonRoute(path, serializer, handler))
+}
+
+internal fun <T : Any> staticJsonRoute(path: String, serializer: KSerializer<T>, handler: suspend () -> T): RouteDefinition {
     require(path.startsWith('/') && path.none { it in "{}*?#" }) {
         "NETON_OPENAPI_BINDING: getJson requires a static path"
     }
-    registerRoute(RouteDefinition(path, HttpMethod.GET, object : RouteHandler, ControllerWireMetadata {
+    return RouteDefinition(path, HttpMethod.GET, object : RouteHandler, ControllerWireMetadata {
         override fun wireMetadata() = ControllerWire(emptyList(), null, null, null, serializer.descriptor, null)
 
         override suspend fun invoke(context: HttpContext, args: HandlerArgs): JsonContent =
             JsonContent(responseJson.encodeToString(serializer, handler()))
-    }))
+    })
 }
 
 /** Bind exactly one required String path segment using the router's decoded arguments. */

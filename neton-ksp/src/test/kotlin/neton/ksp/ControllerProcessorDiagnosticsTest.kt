@@ -153,7 +153,7 @@ class ControllerProcessorDiagnosticsTest {
                     interface KSerializer
                     annotation class Serializable(val with: kotlin.reflect.KClass<*> = KSerializer::class)
                 """.trimIndent()),
-                SourceFile.kotlin("Docs.kt", "package neton.doc.annotations; annotation class ApiOperation(val id: String)"),
+                SourceFile.kotlin("Docs.kt", "package neton.doc.annotations; annotation class ApiOperation(val id: String); @Repeatable annotation class ApiResponse(val status: Int, val description: String)"),
                 SourceFile.kotlin("ForeignAnnotations.kt", """
                     package foreign
                     annotation class Get(val value: String)
@@ -223,6 +223,19 @@ class ControllerProcessorDiagnosticsTest {
             @Get("/wrapped") fun wrapped(): Wrapped = Wrapped(7L)
         """, late = true)
         assertContains(compiled.generatedSource, "unverified response serializer")
+    }
+
+    @Test fun mapKeysAndResponseOverridesAreCheckedBeforeExport() {
+        val map = compile("""@Get("/x") fun x(): Map<Int, String> = emptyMap()""", late = true)
+        assertContains(map.generatedSource, "unverified response serializer")
+        val duplicate = compile("""
+            @Get("/x")
+            @neton.doc.annotations.ApiResponse(200, "first")
+            @neton.doc.annotations.ApiResponse(200, "second")
+            fun x() = "ok"
+        """, late = true)
+        assertContains(duplicate.result.messages, "NETON_DOC_DUPLICATE_RESPONSE")
+        assertContains(duplicate.result.messages, "and @ApiResponse(200)")
     }
 
     @Test fun ambiguousBindingsAreRejectedAtTheirSource() {

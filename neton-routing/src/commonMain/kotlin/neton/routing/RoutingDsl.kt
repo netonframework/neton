@@ -83,6 +83,11 @@ class RouteGroupScope(
             }, upgrade = endpoint,
         ))
     }
+    /** Use the same static binding and response descriptor as RequestEngine.getJson. */
+    fun <T : Any> getJson(path: String, serializer: kotlinx.serialization.KSerializer<T>, handler: suspend () -> T) {
+        engine.registerRoute(staticJsonRoute(joinPath(path), serializer, handler).copy(routeGroup = routeGroup))
+    }
+
     private fun joinPath(path: String): String {
         val p = if (path.startsWith("/")) path else "/$path"
         val pre = prefix.trimEnd('/')

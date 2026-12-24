@@ -113,6 +113,7 @@ final class neton.routing/RouteGroup { // neton.routing/RouteGroup|null[0]
 final class neton.routing/RouteGroupScope { // neton.routing/RouteGroupScope|null[0]
     constructor <init>(neton.core.interfaces/RequestEngine, kotlin/String, kotlin/String, kotlin/String) // neton.routing/RouteGroupScope.<init>|<init>(neton.core.interfaces.RequestEngine;kotlin.String;kotlin.String;kotlin.String){}[0]
 
+    final fun <#A1: kotlin/Any> getJson(kotlin/String, kotlinx.serialization/KSerializer<#A1>, kotlin.coroutines/SuspendFunction0<#A1>) // neton.routing/RouteGroupScope.getJson|getJson(kotlin.String;kotlinx.serialization.KSerializer<0:0>;kotlin.coroutines.SuspendFunction0<0:0>){0§<kotlin.Any>}[0]
     final fun delete(kotlin/String, kotlin.coroutines/SuspendFunction1<neton.core.http/HttpContext, kotlin/Any?>) // neton.routing/RouteGroupScope.delete|delete(kotlin.String;kotlin.coroutines.SuspendFunction1<neton.core.http.HttpContext,kotlin.Any?>){}[0]
     final fun get(kotlin/String, kotlin.coroutines/SuspendFunction1<neton.core.http/HttpContext, kotlin/Any?>) // neton.routing/RouteGroupScope.get|get(kotlin.String;kotlin.coroutines.SuspendFunction1<neton.core.http.HttpContext,kotlin.Any?>){}[0]
     final fun group(kotlin/String, kotlin/Function1<neton.routing/RouteGroupScope, kotlin/Unit>) // neton.routing/RouteGroupScope.group|group(kotlin.String;kotlin.Function1<neton.routing.RouteGroupScope,kotlin.Unit>){}[0]

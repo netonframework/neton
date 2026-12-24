@@ -30,6 +30,7 @@ run("node", "--input-type=module", "-e", """
   assert.equal(pages.length, 1);
   const page = await client[pages[0]]({query: {ref_id: Number.MAX_SAFE_INTEGER}});
   assert.deepEqual(page.data, {
+    byId: {hit: {receipt_id: '9007199254740991', count: 0}, miss: null},
     rows: [{receipt_id: '9007199254740991', count: 0}, null], groups: [[null], []], next_id: '9007199254740991'
   });
   await assert.rejects(() => client[pages[0]]({query: {ref_id: '9223372036854775808'}}),

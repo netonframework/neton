@@ -976,7 +976,13 @@ ${
         val name = declaration.qualifiedName?.asString() ?: return false
         if (type.annotations.any { it.qualifiedName()?.startsWith("kotlinx.serialization.") == true }) return false
         if (name in setOf("kotlin.String", "kotlin.Boolean", "kotlin.Int", "kotlin.Long")) return true
-        if (path.size >= 24 || (name in path && name != "kotlin.collections.List")) return false
+        if (path.size >= 24 || (name in path && name !in setOf("kotlin.collections.List", "kotlin.collections.Map"))) return false
+        if (name == "kotlin.collections.Map") {
+            val key = type.arguments.first().type?.resolve() ?: return false
+            if (key.isMarkedNullable || key.declaration.qualifiedName?.asString() != "kotlin.String" ||
+                !canDescribeJsonCodec(key, path + name)) return false
+            return type.arguments.last().type?.resolve()?.let { canDescribeJsonCodec(it, path + name) } == true
+        }
         if (name == "kotlin.collections.List") return type.arguments.singleOrNull()?.type?.resolve()
             ?.let { canDescribeJsonCodec(it, path + name) } == true
         if (type.arguments.any { it.type == null }) return false

@@ -5,6 +5,8 @@ package neton.doc
 import kotlin.test.*
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.serializer
+import kotlinx.serialization.builtins.MapSerializer
+import neton.routing.group
 import neton.routing.getJson
 import neton.routing.get
 import kotlinx.serialization.descriptors.buildClassSerialDescriptor
@@ -148,6 +150,29 @@ class DocTest {
         }
         assertContains(assertFails { export(module(wire = checked.copy(requestBounds = null))) }
             .message.orEmpty(), "NETON_OPENAPI_VALIDATOR")
+    }
+
+    @Test fun groupedJsonUsesTheMountedControllerContract() {
+        val codec = MapSerializer(String.serializer(), ListSerializer(Long.serializer()))
+        val dsl = object : ModuleInitializer, ContractRouteContributor {
+            override val moduleId = "shop"
+            override fun initialize(ctx: NetonContext) = error("must not start")
+            override fun registerContractRoutes(engine: RequestEngine) {
+                engine.group("shop") {
+                    getJson("/orders", codec) { error("must not execute") }
+                }
+            }
+        }
+        val controller = module("/shop/orders", group = "shop",
+            wire = ControllerWire(emptyList(), null, null, null, codec.descriptor, null))
+        val actual = export(dsl).document
+        assertEquals(export(controller).document, actual)
+        assertContains(actual.toString(), "/v1/shop/orders")
+        val invalid = MapSerializer(Int.serializer(), String.serializer())
+        val failure = assertFails {
+            export(module(wire = ControllerWire(emptyList(), null, null, null, invalid.descriptor, null)))
+        }
+        assertContains(failure.message.orEmpty(), "NETON_OPENAPI_CODEC")
     }
 
     @Test fun typedGetSharesControllerSchemaAndDynamicRoutesReportGaps() {

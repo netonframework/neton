@@ -50,9 +50,10 @@ internal class ControllerDocs(private val function: KSFunctionDeclaration, priva
     private fun model(type: KSType, path: String, seen: List<String> = emptyList()) {
         val cls = type.declaration as? KSClassDeclaration ?: return
         val name = cls.qualifiedName?.asString() ?: return
-        if (seen.size >= 24 || (name in seen && name != "kotlin.collections.List")) return
-        if (name == "kotlin.collections.List") {
-            type.arguments.singleOrNull()?.type?.resolve()?.let { model(it, "$path/*", seen + name) }
+        val container = name == "kotlin.collections.List" || name == "kotlin.collections.Map"
+        if (seen.size >= 24 || (name in seen && !container)) return
+        if (container) {
+            type.arguments.lastOrNull()?.type?.resolve()?.let { model(it, "$path/*", seen + name) }
             return
         }
         if (cls.containingFile == null) return
@@ -90,13 +91,23 @@ internal class ControllerDocs(private val function: KSFunctionDeclaration, priva
         val description = op.text("description").ifBlank { paragraphs.getOrNull(1).orEmpty() }
         val tags = (listOf(tag.text()) + (op.docArg("tags") as? List<*>)?.filterIsInstance<String>().orEmpty())
             .filter(String::isNotBlank).distinct().joinToString(transform = ::kotlinString)
+        val declared = mutableMapOf<Int, String>()
         val responses = function.api("ApiResponse").joinToString { annotation ->
+            val status = annotation.docArg("status") as Int
+            val source = (listOf(annotation, annotation.annotationType) + annotation.arguments)
+                .firstOrNull { it.location is FileLocation } ?: function
+            val origin = sourceOrigin(source, "@ApiResponse($status)")
+            val previous = declared.put(status, origin)
+            require(previous == null) { "NETON_DOC_DUPLICATE_RESPONSE: $previous and $origin" }
             val body = (annotation.docArg("body") as? KSType)?.declaration?.qualifiedName?.asString()
                 ?.takeUnless { it == "kotlin.Unit" }
             require(body == null || body == result?.declaration?.qualifiedName?.asString()) {
                 "NETON_DOC_RESPONSE_TYPE: ${function.qualifiedName} $body"
             }
-            "$prefix.WireResponseInfo(${annotation.docArg("status")}, ${kotlinString(annotation.text("description"))}, ${body?.let(::kotlinString)})"
+            require(annotation.text("description").isNotBlank() && (status == 200 || status == 400 && body == null)) {
+                "NETON_DOC_UNVERIFIED_RESPONSE: $origin"
+            }
+            "$prefix.WireResponseInfo($status, ${kotlinString(annotation.text("description"))}, ${body?.let(::kotlinString)})"
         }
         input?.let {
             model(it, "request")
