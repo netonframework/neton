@@ -1,0 +1,27 @@
+// Klib ABI Dump
+// Targets: [linuxArm64, linuxX64, macosArm64]
+// Rendering settings:
+// - Signature version: 2
+// - Show manifest properties: true
+// - Show declarations: true
+
+// Library unique name: <com.netonstream:neton-retcd>
+final class neton.retcd/RetcdClient { // neton.retcd/RetcdClient|null[0]
+    final fun addresses(kotlin/String): neton.http.client/ServiceAddressSource // neton.retcd/RetcdClient.addresses|addresses(kotlin.String){}[0]
+    final fun changes(kotlin/String): kotlinx.coroutines.flow/Flow<kotlin/Unit> // neton.retcd/RetcdClient.changes|changes(kotlin.String){}[0]
+    final fun config(kotlin/String): neton.core.config/ExternalConfigSource // neton.retcd/RetcdClient.config|config(kotlin.String){}[0]
+    final suspend fun <#A1: kotlin/Any?> withRegistration(kotlin/String, kotlin/String, kotlin/String, kotlin/Int = ..., kotlin.coroutines/SuspendFunction0<#A1>): #A1 // neton.retcd/RetcdClient.withRegistration|withRegistration(kotlin.String;kotlin.String;kotlin.String;kotlin.Int;kotlin.coroutines.SuspendFunction0<0:0>){0§<kotlin.Any?>}[0]
+    final suspend fun publish(kotlin/String, kotlin/String?, kotlin/String, kotlin.collections/Map<kotlin/String, kotlin/String>): kotlin/Boolean // neton.retcd/RetcdClient.publish|publish(kotlin.String;kotlin.String?;kotlin.String;kotlin.collections.Map<kotlin.String,kotlin.String>){}[0]
+    final suspend fun register(kotlin/String, kotlin/String, kotlin/String, kotlin/Int): kotlin/Long // neton.retcd/RetcdClient.register|register(kotlin.String;kotlin.String;kotlin.String;kotlin.Int){}[0]
+    final suspend fun renew(kotlin/Long): kotlin/Long // neton.retcd/RetcdClient.renew|renew(kotlin.Long){}[0]
+    final suspend fun revoke(kotlin/Long) // neton.retcd/RetcdClient.revoke|revoke(kotlin.Long){}[0]
+}
+
+final class neton.retcd/RetcdException : kotlin/Exception { // neton.retcd/RetcdException|null[0]
+    constructor <init>(kotlin/Int) // neton.retcd/RetcdException.<init>|<init>(kotlin.Int){}[0]
+
+    final val code // neton.retcd/RetcdException.code|{}code[0]
+        final fun <get-code>(): kotlin/Int // neton.retcd/RetcdException.code.<get-code>|<get-code>(){}[0]
+}
+
+final suspend fun <#A: kotlin/Any?> neton.retcd/withRetcd(kotlin/String, kotlin/Int = ..., kotlin/String? = ..., kotlin.coroutines/SuspendFunction1<neton.retcd/RetcdClient, #A>): #A // neton.retcd/withRetcd|withRetcd(kotlin.String;kotlin.Int;kotlin.String?;kotlin.coroutines.SuspendFunction1<neton.retcd.RetcdClient,0:0>){0§<kotlin.Any?>}[0]

@@ -7,10 +7,15 @@ import sys
 MODULES = {
     "neton", "neton-cache", "neton-core", "neton-database", "neton-http",
     "neton-jobs", "neton-ksp", "neton-logging", "neton-net",
-    "neton-redis", "neton-routing", "neton-security", "neton-storage", "neton-validation",
+    "neton-redis", "neton-retcd", "neton-routing", "neton-security", "neton-storage", "neton-validation",
     "neton-websocket", "neton-durable", "neton-saga", "neton-doc",
 }
 NATIVE_TARGETS = {"linuxArm64", "linuxX64", "macosArm64", "mingwX64"}
+
+
+def native_targets(module):
+    # msgtrans 0.5.1 has no Windows artifact. Only the optional adapter is affected.
+    return NATIVE_TARGETS - {"mingwX64"} if module == "neton-retcd" else NATIVE_TARGETS
 
 
 def verify_dump(module, text):
@@ -19,7 +24,8 @@ def verify_dump(module, text):
             raise ValueError("Empty KSP JVM API baseline")
         return
     targets = re.search(r"^// Targets: \[([^\]]+)\]$", text, re.MULTILINE)
-    if not targets or set(targets[1].split(", ")) != NATIVE_TARGETS:
+    expected = native_targets(module)
+    if not targets or set(targets[1].split(", ")) != expected:
         raise ValueError(f"Incomplete ABI targets for {module}")
     if f"// Library unique name: <com.netonstream:{module}>" not in text:
         raise ValueError(f"Wrong ABI artifact identity: {module}")
