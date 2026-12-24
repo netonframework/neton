@@ -1,12 +1,12 @@
-name: retcd Native contract
+name: Koris Native contract
 on:
   workflow_dispatch:
   push:
     branches: [main]
     paths:
-      - '.github/workflows/retcd-contract.yml'
-      - 'tools/ci/retcd-interop.py'
-      - 'neton-retcd/**'
+      - '.github/workflows/koris-contract.yml'
+      - 'tools/ci/koris-interop.py'
+      - 'neton-koris/**'
 permissions:
   contents: read
 jobs:
@@ -20,27 +20,27 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           repository: zoujiaqing/retcd
-          ref: 68ba724c6eb215076ea32b16ddf7494c3f63460a
-          path: build/retcd
+          ref: 93048743a4011e3c520e2855e310fe491aaad2df
+          path: build/koris
           persist-credentials: false
       - uses: actions/setup-java@v6.3.0
         with:
           distribution: temurin
           java-version: '17'
-      - name: Build pinned retcd
+      - name: Build pinned Koris
         env:
           CARGO_PROFILE_DEV_DEBUG: '0'
         run: |
           sudo apt-get update && sudo apt-get install -y protobuf-compiler
-          cargo build --manifest-path build/retcd/Cargo.toml --locked --bin retcd
+          cargo build --manifest-path build/koris/Cargo.toml --locked --bin koris
       - name: Link Native Linux x64 client
         run: |
-          bash tools/ci/retry-gradle-central.sh "$RUNNER_TEMP/retcd-gradle" \
+          bash tools/ci/retry-gradle-central.sh "$RUNNER_TEMP/koris-gradle" \
             ./gradlew --no-daemon -I tools/ci/require-published-dependencies.init.gradle \
-            -Pnetonstream.local=false :neton-retcd:linkDebugTestLinuxX64
+            -Pnetonstream.local=false :neton-koris:linkDebugTestLinuxX64
       - name: Validate encrypted access, recovery and three-node failover
         run: |
-          export NETON_RETCD_TLS_HOST="$(hostname -I | awk '{print $1}')"
-          test -n "$NETON_RETCD_TLS_HOST"
-          python3 -Bu tools/ci/retcd-interop.py build/retcd/target/debug/retcd \
-            neton-retcd/build/bin/linuxX64/debugTest/test.kexe
+          export NETON_KORIS_TLS_HOST="$(hostname -I | awk '{print $1}')"
+          test -n "$NETON_KORIS_TLS_HOST"
+          python3 -Bu tools/ci/koris-interop.py build/koris/target/debug/koris \
+            neton-koris/build/bin/linuxX64/debugTest/test.kexe

@@ -16,13 +16,13 @@ class AbiPolicyTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             verify_dump("neton-database", self.database().replace("linuxArm64, ", ""))
 
-    def test_retcd_distinguishes_available_native_variants(self):
-        dump = self.database().replace("neton-database", "neton-retcd")
-        verify_dump("neton-retcd", dump.replace(", mingwX64", ""))
+    def test_koris_distinguishes_available_native_variants(self):
+        dump = self.database().replace("neton-database", "neton-koris")
+        verify_dump("neton-koris", dump.replace(", mingwX64", ""))
         with self.assertRaises(ValueError):
-            verify_dump("neton-retcd", dump)
+            verify_dump("neton-koris", dump)
         with self.assertRaises(ValueError):
-            verify_dump("neton-retcd", dump.replace("linuxX64, ", "").replace(", mingwX64", ""))
+            verify_dump("neton-koris", dump.replace("linuxX64, ", "").replace(", mingwX64", ""))
 
     def test_wrong_identity_fails(self):
         with self.assertRaises(ValueError):

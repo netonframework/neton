@@ -1,4 +1,4 @@
-package neton.retcd
+package neton.koris
 
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.Flow
@@ -24,25 +24,25 @@ private fun segment(value: String): String {
     return value
 }
 
-class RetcdException(val code: Int) : Exception("retcd error $code")
+class KorisException(val code: Int) : Exception("koris error $code")
 
 /** One local connection per block. A failed write is never replayed implicitly. */
 @OptIn(DelicateCoroutinesApi::class, ExperimentalCoroutinesApi::class)
-suspend fun <T> withRetcd(
+suspend fun <T> withKoris(
     namespace: String,
     port: Int = 2379,
     token: String? = null,
-    block: suspend (RetcdClient) -> T,
+    block: suspend (KorisClient) -> T,
 ): T = session(namespace, port, token, TcpClientTransport("127.0.0.1", port), block)
 
 /** TLS-only access. Verify the host against the certificate SAN and the caller's PEM roots. */
-suspend fun <T> withRetcdTls(
+suspend fun <T> withKorisTls(
     namespace: String,
     host: String,
     port: Int,
     trustRootsPem: ByteArray,
     token: String? = null,
-    block: suspend (RetcdClient) -> T,
+    block: suspend (KorisClient) -> T,
 ): T {
     require(host.isNotBlank() && trustRootsPem.isNotEmpty())
     val identity = peerIdentityOf(host)
@@ -63,13 +63,13 @@ private suspend fun <T> session(
     port: Int,
     token: String?,
     transport: ClientTransport,
-    block: suspend (RetcdClient) -> T,
+    block: suspend (KorisClient) -> T,
 ): T = coroutineScope {
     val root = "/neton/${segment(namespace)}"
     require(port in 1..65535)
     val ready = CompletableDeferred<Link>()
     val stop = CompletableDeferred<Unit>()
-    newSingleThreadContext("retcd-io").use { dispatcher ->
+    newSingleThreadContext("koris-io").use { dispatcher ->
         val worker = launch(dispatcher) {
             neton.io.net.runReactor {
                 val link = Link(this, transport)
@@ -85,7 +85,7 @@ private suspend fun <T> session(
             if (!ready.isCompleted) ready.completeExceptionally(cause ?: IllegalStateException("reactor stopped"))
         }
         try {
-            block(RetcdClient(ready.await(), root, token))
+            block(KorisClient(ready.await(), root, token))
         } finally {
             stop.complete(Unit)
             withContext(NonCancellable) { worker.join() }
@@ -105,7 +105,7 @@ internal class Link(private val scope: CoroutineScope, private val transport: Cl
             current ?: withContext(scope.coroutineContext.minusKey(Job)) {
                 withTimeoutOrNull(5000) {
                     Transport.connect(scope, transport).also { current = it }
-                } ?: throw RetcdException(4)
+                } ?: throw KorisException(4)
             }
         }
         try {
@@ -132,7 +132,7 @@ internal class Link(private val scope: CoroutineScope, private val transport: Cl
     }
 }
 
-class RetcdClient internal constructor(
+class KorisClient internal constructor(
     private val connection: Link,
     private val root: String,
     private val token: String?,
@@ -146,7 +146,7 @@ class RetcdClient internal constructor(
         require(bytes.size <= 1048576)
         val reply = connection.request(bytes)
         val envelope = Json.parseToJsonElement(reply.decodeToString(throwOnInvalidSequence = true)).jsonObject
-        envelope["error"]?.let { throw RetcdException(it.jsonObject.getValue("code").jsonPrimitive.int) }
+        envelope["error"]?.let { throw KorisException(it.jsonObject.getValue("code").jsonPrimitive.int) }
         return envelope.getValue("result").jsonObject
     }
 
@@ -198,7 +198,7 @@ class RetcdClient internal constructor(
             while (isActive) {
                 delay(ttl * 1000L / 3)
                 ttl = renew(lease)
-                check(ttl > 0) { "retcd lease expired" }
+                check(ttl > 0) { "koris lease expired" }
             }
         }
         var failure: Throwable? = null
@@ -251,7 +251,7 @@ class RetcdClient internal constructor(
                         }
                     })
                     break
-                } catch (failure: RetcdException) {
+                } catch (failure: KorisException) {
                     if (failure.code != 4) throw failure
                 }
             }

@@ -1,35 +1,35 @@
-package neton.retcd
+package neton.koris
 
 import kotlin.test.*
 import kotlinx.coroutines.*
 import kotlinx.serialization.json.*
 import neton.core.config.getEnv
 
-class RetcdTest {
+class KorisTest {
     @Test fun invalidNamespace() = runBlocking<Unit> {
-        assertFailsWith<IllegalArgumentException> { withRetcd("../prod") {} }
+        assertFailsWith<IllegalArgumentException> { withKoris("../prod") {} }
     }
 
     @Test fun interop() = runBlocking<Unit> {
-        if (getEnv("NETON_RETCD_DISPOSABLE") != "1") return@runBlocking
-        val port = getEnv("NETON_RETCD_PORT")?.toInt() ?: return@runBlocking
-        getEnv("NETON_RETCD_MODE")?.let { mode ->
+        if (getEnv("NETON_KORIS_DISPOSABLE") != "1") return@runBlocking
+        val port = getEnv("NETON_KORIS_PORT")?.toInt() ?: return@runBlocking
+        getEnv("NETON_KORIS_MODE")?.let { mode ->
             withTimeout(25000) { exercise(mode, port) }
             return@runBlocking
         }
         withTimeout(30000) {
-            withRetcd("test", port) { writer ->
-                withRetcd("test", port) read@{ reader ->
+            withKoris("test", port) { writer ->
+                withKoris("test", port) read@{ reader ->
                     val source = reader.config("orders")
                     val files = mapOf("orders.conf" to "limit = 5")
-                    if (getEnv("NETON_RETCD_RESTART") != null) {
+                    if (getEnv("NETON_KORIS_RESTART") != null) {
                         assertEquals("v3", source.currentRelease())
                         assertEquals(files, source.readRelease("v1"))
                         verifyAuth(writer, port)
-                        println("RETCD_RESTART_OK")
+                        println("KORIS_RESTART_OK")
                         return@read
                     }
-                    assertEquals(12, assertFailsWith<RetcdException> {
+                    assertEquals(12, assertFailsWith<KorisException> {
                         reader.call("bad", buildJsonObject {})
                     }.code)
                     assertTrue(writer.publish("orders", null, "v1", files))
@@ -53,9 +53,9 @@ class RetcdTest {
                     writer.call("kv.compaction", buildJsonObject { put("revision", (rev + 1).toString()) })
                     val compacted = reader.call("watch", watchBody(rev))
                     assertTrue(compacted.getValue("canceled").jsonPrimitive.boolean)
-                    withRetcd("test", port) { watch -> runtime(writer, reader, watch) }
+                    withKoris("test", port) { watch -> runtime(writer, reader, watch) }
                     val addresses = reader.addresses("orders")
-                    withRetcd("other", port) { other ->
+                    withKoris("other", port) { other ->
                         assertFails { other.config("orders").currentRelease() }
                     }
                     assertTrue(addresses.resolve().isEmpty())
@@ -81,7 +81,7 @@ class RetcdTest {
                     writer.register("orders", "two", "127.0.0.2", 2)
                     assertEquals(1, addresses.resolve().size)
                     withTimeout(12000) { while (addresses.resolve().isNotEmpty()) delay(150) }
-                    println("RETCD_LIVE_OK")
+                    println("KORIS_LIVE_OK")
                 }
             }
         }
@@ -92,7 +92,7 @@ class RetcdTest {
 @kotlinx.serialization.Serializable
 private data class Limits(val limit: Int)
 
-private fun runtime(writer: RetcdClient, reader: RetcdClient, watch: RetcdClient) {
+private fun runtime(writer: KorisClient, reader: KorisClient, watch: KorisClient) {
     val done = CompletableDeferred<Unit>()
     neton.core.Neton.run {
         externalConfig(
@@ -103,7 +103,7 @@ private fun runtime(writer: RetcdClient, reader: RetcdClient, watch: RetcdClient
             require(it.get<Limits>().limit > 0)
         }
         modules(object : neton.core.module.ModuleInitializer {
-            override val moduleId = "retcd"
+            override val moduleId = "koris"
             override fun initialize(ctx: neton.core.component.NetonContext) {
                 ctx.get<neton.core.service.ServiceRegistry>().register("worker", explicitReady = true) { ready ->
                     object : neton.core.service.NetonService {
@@ -136,43 +136,43 @@ private fun runtime(writer: RetcdClient, reader: RetcdClient, watch: RetcdClient
     }
 }
 
-private suspend fun verifyAuth(admin: RetcdClient, port: Int) {
+private suspend fun verifyAuth(admin: KorisClient, port: Int) {
     val credentials = buildJsonObject {
         put("name", "root")
-        put("password", requireNotNull(getEnv("NETON_RETCD_TEST_PASSWORD")))
+        put("password", requireNotNull(getEnv("NETON_KORIS_TEST_PASSWORD")))
     }
     admin.call("auth.role.add", buildJsonObject { put("name", "root") })
     admin.call("auth.user.add", credentials)
     admin.call("auth.user.grant", buildJsonObject { put("role", "root"); put("user", "root") })
     admin.call("auth.enable", buildJsonObject {})
-    val denied = assertFailsWith<RetcdException> { admin.config("orders").currentRelease() }
+    val denied = assertFailsWith<KorisException> { admin.config("orders").currentRelease() }
     assertEquals(3, denied.code) // The existing handler maps missing identity to USER_EMPTY.
-    withRetcd("test", port, "invalid-fixture-token") { client ->
-        assertEquals(16, assertFailsWith<RetcdException> { client.config("orders").currentRelease() }.code)
+    withKoris("test", port, "invalid-fixture-token") { client ->
+        assertEquals(16, assertFailsWith<KorisException> { client.config("orders").currentRelease() }.code)
     }
     val token = admin.call("auth.authenticate", credentials).getValue("token").jsonPrimitive.content
-    withRetcd("test", port, token) { client ->
+    withKoris("test", port, token) { client ->
         assertEquals("v3", client.config("orders").currentRelease())
     }
 }
 
 private suspend fun exercise(mode: String, port: Int) {
     if (mode == "tls") {
-        val host = requireNotNull(getEnv("NETON_RETCD_HOST"))
-        val roots = requireNotNull(getEnv("NETON_RETCD_CA")).encodeToByteArray()
-        val wrong = requireNotNull(getEnv("NETON_RETCD_WRONG_CA")).encodeToByteArray()
-        suspend fun login(ca: ByteArray) = withRetcdTls("test", host, port, ca) { client ->
+        val host = requireNotNull(getEnv("NETON_KORIS_HOST"))
+        val roots = requireNotNull(getEnv("NETON_KORIS_CA")).encodeToByteArray()
+        val wrong = requireNotNull(getEnv("NETON_KORIS_WRONG_CA")).encodeToByteArray()
+        suspend fun login(ca: ByteArray) = withKorisTls("test", host, port, ca) { client ->
             client.call("auth.authenticate", buildJsonObject {
                 put("name", "root")
-                put("password", requireNotNull(getEnv("NETON_RETCD_TEST_PASSWORD")))
+                put("password", requireNotNull(getEnv("NETON_KORIS_TEST_PASSWORD")))
             }).getValue("token").jsonPrimitive.content
         }
         val failure = assertFails { login(wrong) }
-        assertFalse(failure is RetcdException || failure is CancellationException)
+        assertFalse(failure is KorisException || failure is CancellationException)
         val token = login(roots)
-        withRetcdTls("test", host, port, roots, token) { client ->
+        withKorisTls("test", host, port, roots, token) { client ->
             if (host != "127.0.0.1" && host != "::1") {
-                val denied = assertFailsWith<RetcdException> {
+                val denied = assertFailsWith<KorisException> {
                     client.call("auth.disable", buildJsonObject {})
                 }
                 assertEquals(7, denied.code)
@@ -182,16 +182,16 @@ private suspend fun exercise(mode: String, port: Int) {
             assertTrue(client.publish("orders", "v3", "v4", mapOf("orders.conf" to "limit = 18")))
             assertEquals("v4", source.currentRelease())
         }
-        println("RETCD_TLS_OK")
+        println("KORIS_TLS_OK")
         return
     }
-    withRetcd("cluster", port) { client ->
+    withKoris("cluster", port) { client ->
         val status = client.call("maintenance.status", buildJsonObject {})
         val id = status.getValue("header").jsonObject.getValue("member_id").jsonPrimitive.content
         val leader = status["leader"]?.jsonPrimitive?.content ?: "0"
-        println("RETCD_NODE $id $leader")
+        println("KORIS_NODE $id $leader")
         when (mode) {
-            "status" -> return@withRetcd
+            "status" -> return@withKoris
             "create", "update" -> {
                 assertEquals(id, leader)
                 val next = if (mode == "create") "a" else "b"
@@ -208,6 +208,6 @@ private suspend fun exercise(mode: String, port: Int) {
             }
             else -> error("unknown fixture mode")
         }
-        println("RETCD_CLUSTER_OK")
+        println("KORIS_CLUSTER_OK")
     }
 }

@@ -10,10 +10,10 @@ from candidate_artifacts import GROUP, MODULES, coordinates, verify_repository
 
 
 class CandidateRepositoryTest(unittest.TestCase):
-    def test_retcd_only_requires_published_native_targets(self):
-        self.assertEqual({name for name, owner in coordinates().items() if owner == "neton-retcd"},
-                         {"neton-retcd", "neton-retcd-macosarm64", "neton-retcd-linuxx64",
-                          "neton-retcd-linuxarm64"})
+    def test_koris_only_requires_published_native_targets(self):
+        self.assertEqual({name for name, owner in coordinates().items() if owner == "neton-koris"},
+                         {"neton-koris", "neton-koris-macosarm64", "neton-koris-linuxx64",
+                          "neton-koris-linuxarm64"})
         self.assertIn("neton-core-mingwx64", coordinates())
 
     def setUp(self):
@@ -73,7 +73,7 @@ class CandidateRepositoryTest(unittest.TestCase):
 
     def test_complete_inventory(self):
         report = self.verify()
-        self.assertEqual(report["coordinates"], 91)  # 17 × 5, retcd × 4, KSP and BOM.
+        self.assertEqual(report["coordinates"], 91)  # 17 × 5, koris × 4, KSP and BOM.
         self.assertEqual(report["signedPayloads"], 90 * 4 + 2)  # Four files per module, two for the BOM.
 
     def test_missing_native_coordinate_fails(self):

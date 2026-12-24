@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Start retcd, run the Native contract, restart on the same data and verify clean recovery."""
+"""Start koris, run the Native contract, restart on the same data and verify clean recovery."""
 from contextlib import ExitStack
 import os
 import ipaddress
@@ -28,14 +28,14 @@ def ready(process, metrics):
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
         if process.poll() is not None:
-            raise RuntimeError("retcd failed to start")
+            raise RuntimeError("koris failed to start")
         try:
             with http.open(f"http://127.0.0.1:{metrics}/readyz", timeout=1) as response:
                 if response.status == 200:
                     return
         except (OSError, urllib.error.URLError):
             time.sleep(0.1)
-    raise TimeoutError("retcd readiness timeout")
+    raise TimeoutError("koris readiness timeout")
 
 
 def check_client_boundary(server):
@@ -54,10 +54,10 @@ def run(server, test, directory):
     client, peer, metrics = ports()
     url = f"http://127.0.0.1:{peer}"
     password = secrets.token_hex(20)
-    host = str(ipaddress.ip_address(os.getenv("NETON_RETCD_TLS_HOST", "127.0.0.1")))
+    host = str(ipaddress.ip_address(os.getenv("NETON_KORIS_TLS_HOST", "127.0.0.1")))
     for name in ("server", "other"):
         subprocess.run(["openssl", "req", "-x509", "-nodes", "-newkey", "rsa:2048",
-                        "-days", "1", "-subj", "/CN=retcd.test", "-addext", f"subjectAltName=IP:{host}",
+                        "-days", "1", "-subj", "/CN=koris.test", "-addext", f"subjectAltName=IP:{host}",
                         "-keyout", name + ".key", "-out", name + ".pem"],
                        cwd=directory, check=True, stderr=subprocess.PIPE)
     for phase in ("live", "restart", "tls"):
@@ -77,23 +77,23 @@ def run(server, test, directory):
                                       stdout=log, stderr=subprocess.STDOUT) as process:
                     try:
                         ready(process, metrics)
-                        env = dict(os.environ, NETON_RETCD_PORT=str(client), NETON_RETCD_DISPOSABLE="1")
-                        env.pop("NETON_RETCD_RESTART", None)
-                        env.pop("NETON_RETCD_MODE", None)
-                        env["NETON_RETCD_TEST_PASSWORD"] = password
+                        env = dict(os.environ, NETON_KORIS_PORT=str(client), NETON_KORIS_DISPOSABLE="1")
+                        env.pop("NETON_KORIS_RESTART", None)
+                        env.pop("NETON_KORIS_MODE", None)
+                        env["NETON_KORIS_TEST_PASSWORD"] = password
                         if phase == "tls":
-                            env.update(NETON_RETCD_MODE="tls", NETON_RETCD_HOST=host,
-                                       NETON_RETCD_CA=Path(directory, "server.pem").read_text(),
-                                       NETON_RETCD_WRONG_CA=Path(directory, "other.pem").read_text())
+                            env.update(NETON_KORIS_MODE="tls", NETON_KORIS_HOST=host,
+                                       NETON_KORIS_CA=Path(directory, "server.pem").read_text(),
+                                       NETON_KORIS_WRONG_CA=Path(directory, "other.pem").read_text())
                         elif restart:
-                            env["NETON_RETCD_RESTART"] = "1"
+                            env["NETON_KORIS_RESTART"] = "1"
                         run_test = subprocess.run([test], env=env, cwd=directory, timeout=50,
                                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
                         print(run_test.stdout.decode(errors="replace"))
                         run_test.check_returncode()
-                        marker = b"RETCD_RESTART_OK" if restart else b"RETCD_LIVE_OK"
+                        marker = b"KORIS_RESTART_OK" if restart else b"KORIS_LIVE_OK"
                         if phase == "tls":
-                            marker = b"RETCD_TLS_OK"
+                            marker = b"KORIS_TLS_OK"
                         if marker not in run_test.stdout.splitlines():
                             raise RuntimeError("Native interop contract did not execute")
                     finally:
@@ -108,7 +108,7 @@ def run(server, test, directory):
                 if (process.returncode or b"not closed cleanly" in output or
                         b"applied state is durable; stopped" not in output or
                         b"session drain incomplete" in output):
-                    raise RuntimeError("retcd did not shut down cleanly")
+                    raise RuntimeError("koris did not shut down cleanly")
             except Exception:
                 log.seek(0)
                 print(log.read().decode(errors="replace")[-3000:], file=sys.stderr)
@@ -132,12 +132,12 @@ def cluster(server, test, directory):
             processes[i] = subprocess.Popen(args, cwd=directory, stdout=log, stderr=subprocess.STDOUT)
 
     def invoke(i, mode):
-        env = dict(os.environ, NETON_RETCD_PORT=str(reserved[i]), NETON_RETCD_DISPOSABLE="1",
-                   NETON_RETCD_MODE=mode)
+        env = dict(os.environ, NETON_KORIS_PORT=str(reserved[i]), NETON_KORIS_DISPOSABLE="1",
+                   NETON_KORIS_MODE=mode)
         p = subprocess.run([test], cwd=directory, env=env, stdout=subprocess.PIPE,
                            stderr=subprocess.STDOUT, text=True, timeout=35)
-        match = re.search(r"RETCD_NODE (\d+) (\d+)", p.stdout)
-        if p.returncode or not match or (mode != "status" and "RETCD_CLUSTER_OK" not in p.stdout):
+        match = re.search(r"KORIS_NODE (\d+) (\d+)", p.stdout)
+        if p.returncode or not match or (mode != "status" and "KORIS_CLUSTER_OK" not in p.stdout):
             raise RuntimeError(p.stdout[:1200])
         return match.groups()
 
@@ -177,7 +177,7 @@ def cluster(server, test, directory):
                     if time.monotonic() >= until:
                         raise
                     time.sleep(.25)
-        print("RETCD_CLUSTER_OK")
+        print("KORIS_CLUSTER_OK")
     except Exception:
         for log in Path(directory).glob("node*.log"):
             print(log.read_text()[-700:])

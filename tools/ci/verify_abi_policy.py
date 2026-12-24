@@ -7,7 +7,7 @@ import sys
 MODULES = {
     "neton", "neton-cache", "neton-core", "neton-database", "neton-http",
     "neton-jobs", "neton-ksp", "neton-logging", "neton-net",
-    "neton-redis", "neton-retcd", "neton-routing", "neton-security", "neton-storage", "neton-validation",
+    "neton-redis", "neton-koris", "neton-routing", "neton-security", "neton-storage", "neton-validation",
     "neton-websocket", "neton-durable", "neton-saga", "neton-doc",
 }
 NATIVE_TARGETS = {"linuxArm64", "linuxX64", "macosArm64", "mingwX64"}
@@ -15,7 +15,7 @@ NATIVE_TARGETS = {"linuxArm64", "linuxX64", "macosArm64", "mingwX64"}
 
 def native_targets(module):
     # msgtrans 0.5.1 has no Windows artifact. Only the optional adapter is affected.
-    return NATIVE_TARGETS - {"mingwX64"} if module == "neton-retcd" else NATIVE_TARGETS
+    return NATIVE_TARGETS - {"mingwX64"} if module == "neton-koris" else NATIVE_TARGETS
 
 
 def verify_dump(module, text):
