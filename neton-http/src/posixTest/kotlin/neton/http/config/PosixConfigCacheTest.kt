@@ -19,6 +19,11 @@ class PosixConfigCacheTest {
             assertFails { cache("other").restore() }
             assertFails { cache(secret = Random.nextBytes(32)).restore() }
             assertFails { cache().store("r2", files + ("secret.conf" to "invalid")) }
+            time = 149
+            assertFailsWith<IllegalStateException> {
+                cache().replace("r2", files) { error("interrupted before rename") }
+            }
+            repeat(3) { assertEquals("r1" to files, cache().restore()) }
             assertEquals("r1" to files, cache().restore())
             time = 99
             assertFails { cache().restore() }

@@ -60,34 +60,40 @@ class ExternalConfig internal constructor(
     private val env = ConfigLoader.resolveEnvironment(args)
     private val args = args.copyOf()
     private val environment = getEnvMap().toMap()
-    private val state = AtomicReference<ExternalConfigSnapshot?>(null)
+    private data class Published(val snapshot: ExternalConfigSnapshot, val status: ConfigStatus)
+    private val state = AtomicReference<Published?>(null)
     private var worker: Job? = null
     private lateinit var startupFiles: Map<String, String>
     private lateinit var localFiles: Map<String, String?>
     private var activeFiles: Map<String, String> = emptyMap()
     private var attempt = 0L
     private val policy = source as? ConfigSourcePolicy
-    private val status = AtomicReference<ConfigStatus?>(null)
     private var observed: String? = null
 
-    fun status(): ConfigStatus = checkNotNull(status.value)
+    fun status(): ConfigStatus = checkNotNull(state.value).status
+
+    // The lifecycle worker is the only writer. Readers never see a new version with old health.
+    private fun updateStatus(next: ConfigStatus) {
+        state.value = Published(snapshot(), next)
+    }
 
     private fun confirm(candidate: Candidate) {
         val now = Clock.System.now().toEpochMilliseconds()
-        val cacheFailed = try {
-            policy?.cache?.store(candidate.snapshot.release, candidate.files.toMap())
-            false
+        val status = ConfigStatus(ConfigOrigin.REMOTE, candidate.snapshot.release, candidate.snapshot.release,
+            ConfigHealth.CURRENT, now, null, false)
+        state.value = Published(candidate.snapshot, status)
+        if (policy?.cache == null) return
+        try {
+            policy.cache.store(candidate.snapshot.release, candidate.files.toMap())
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
             event("cache_failed", attempt, candidate.snapshot.release)
-            true
+            updateStatus(status.copy(cacheWriteFailed = true))
         }
-        status.value = ConfigStatus(ConfigOrigin.REMOTE, candidate.snapshot.release, candidate.snapshot.release,
-            ConfigHealth.CURRENT, now, null, cacheFailed)
     }
 
-    fun snapshot(): ExternalConfigSnapshot = checkNotNull(state.value)
+    fun snapshot(): ExternalConfigSnapshot = checkNotNull(state.value).snapshot
 
     internal suspend fun initialize(): Map<String, String?> {
         var origin = ConfigOrigin.REMOTE
@@ -115,10 +121,10 @@ class ExternalConfig internal constructor(
         } ?: error("Required external configuration unavailable or invalid")
         startupFiles = initial.files
         activeFiles = initial.files
-        state.value = initial.snapshot
         if (origin == ConfigOrigin.REMOTE) confirm(initial)
         else {
-            status.value = ConfigStatus(origin, initial.snapshot.release, null, ConfigHealth.DEGRADED, null, null, false)
+            state.value = Published(initial.snapshot, ConfigStatus(origin, initial.snapshot.release,
+                null, ConfigHealth.DEGRADED, null, null, false))
             event("degraded", attempt, initial.snapshot.release)
         }
         return localFiles + startupFiles
@@ -159,16 +165,15 @@ class ExternalConfig internal constructor(
                     if (candidate != null) {
                         if (candidate.files.any { (key, value) -> key !in hotFiles && activeFiles[key] != value }) {
                             event("pending_restart", attempt, candidate.snapshot.release)
-                            status.value = status().copy(observed = candidate.snapshot.release,
-                                health = ConfigHealth.PENDING_RESTART, retryMillis = null)
+                            updateStatus(status().copy(observed = candidate.snapshot.release,
+                                health = ConfigHealth.PENDING_RESTART, retryMillis = null))
                         } else {
                             activeFiles = candidate.files
-                            state.value = candidate.snapshot
                             confirm(candidate)
                             event("applied", attempt, candidate.snapshot.release)
                         }
-                    } else status.value = status().copy(observed = snapshot().release, health = ConfigHealth.CURRENT,
-                        confirmedMillis = Clock.System.now().toEpochMilliseconds(), retryMillis = null)
+                    } else updateStatus(status().copy(observed = snapshot().release, health = ConfigHealth.CURRENT,
+                        confirmedMillis = Clock.System.now().toEpochMilliseconds(), retryMillis = null))
                     if (retry) event("retry.recovered", attempt, snapshot().release)
                     retry = false
                     backoff = retryMillis
@@ -177,11 +182,11 @@ class ExternalConfig internal constructor(
                 } catch (failure: Exception) {
                     event("rejected", attempt, snapshot().release)
                     if (retry) backoff = minOf(backoff * 2, 30_000)
-                    status.value = status().copy(observed = observed, retryMillis = backoff, health = when (failure) {
+                    updateStatus(status().copy(observed = observed, retryMillis = backoff, health = when (failure) {
                         is PointerUnavailable, is ConfigUnavailable -> ConfigHealth.DEGRADED
                         is ConfigAccessDenied -> ConfigHealth.DENIED
                         else -> ConfigHealth.REJECTED
-                    })
+                    }))
                     retry = true
                 } finally {
                     event("attempt.done", id)
@@ -207,7 +212,7 @@ class ExternalConfig internal constructor(
         repeat(8) {
             require(RELEASE.matches(release))
             observed = release
-            if (release == state.value?.release && status.value?.origin == ConfigOrigin.REMOTE)
+            if (release == state.value?.snapshot?.release && state.value?.status?.origin == ConfigOrigin.REMOTE)
                 return@withTimeoutOrNull LoadResult(null)
             event("observed", id, release)
             val files = source.readRelease(release).toMap()
@@ -223,18 +228,18 @@ class ExternalConfig internal constructor(
     private class PointerUnavailable : Exception()
 
     private fun prepareCandidate(release: String, files: Map<String, String>): Candidate {
-            require(RELEASE.matches(release))
-            require(files.isNotEmpty() && files.keys.all { FILE.matches(it) })
-            require(files.keys.containsAll(hotFiles)) { "Hot files must belong to the managed release" }
-            if (::startupFiles.isInitialized) require(files.keys == startupFiles.keys)
-            if (!::localFiles.isInitialized || !::startupFiles.isInitialized) {
-                localFiles = captureLocal(files.keys)
-            }
-            val snapshot = prepare(release, files)
-            typedValidation?.invoke(snapshot)
-            validate(snapshot)
-            snapshot.seal()
-            return Candidate(files, snapshot)
+        require(RELEASE.matches(release))
+        require(files.isNotEmpty() && files.keys.all { FILE.matches(it) })
+        require(files.keys.containsAll(hotFiles)) { "Hot files must belong to the managed release" }
+        if (::startupFiles.isInitialized) require(files.keys == startupFiles.keys)
+        if (!::localFiles.isInitialized || !::startupFiles.isInitialized) {
+            localFiles = captureLocal(files.keys)
+        }
+        val snapshot = prepare(release, files)
+        typedValidation?.invoke(snapshot)
+        validate(snapshot)
+        snapshot.seal()
+        return Candidate(files, snapshot)
     }
 
     private fun captureLocal(files: Set<String>): Map<String, String?> =

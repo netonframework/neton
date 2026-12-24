@@ -17,6 +17,12 @@ def require_members(actual, expected):
         raise AssertionError("Unexpected service membership")
 
 
+def require_redacted(outputs, markers):
+    for output in outputs:
+        if any(marker and marker in output for marker in markers):
+            raise AssertionError("Diagnostic contains protected data")
+
+
 def precedence_and_rejection(publish, start, state, applied, stop, wait, rejected):
     """start(label, lane, ...) isolates the two readers and returns a driver handle."""
     publish("Base", "base", environment="", extra='optional = "present"\n')
@@ -36,10 +42,9 @@ def precedence_and_rejection(publish, start, state, applied, stop, wait, rejecte
     assert state(plain)[4:6] == ["env", "env"]
     stop(plain)
     for index, defect in enumerate(("missing", "digest", "validate")):
-        counts = [rejected(node) for node in (a, b)]
         publish(f"bad{index}", "bad", defect=defect)
-        for node, count in zip((a, b), counts):
-            wait(lambda: rejected(node) > count, f"{defect} rejected")
+        for node in (a, b):
+            wait(lambda: rejected(node, f"bad{index}"), f"{defect} rejected")
             require_group(state(node), "A", "a", "cold0")
     return a, b
 
@@ -50,10 +55,12 @@ def run(binary, output):
     root = Path(__file__).resolve().parent
     report = dict(provider="consul", revision=os.environ["GITHUB_SHA"], target="linuxX64",
                   version=subprocess.check_output(["consul", "version"], text=True).splitlines()[0],
-                  checks=[], passed=False)
+                  deployment="single-agent-dev", acl="default-deny", timeout_seconds=300,
+                  driver_retries=0, checks=[], passed=False)
     for script, markers in (
         ("consul_contract.py", ["Consul registry contract passed"]),
-        ("external_config_contract.py", [f"CFG-0{i} " for i in range(1, 6)] + ["B5_WATCH_OK", "B5_CACHE_OK"]),
+        ("external_config_contract.py", [f"CFG-0{i} " for i in range(1, 6)] +
+         ["B5_WATCH_OK", "B5_CACHE_OK", "B5_DIAGNOSTICS_OK"]),
         ("consul_neton_contract.py", ["CONSUL_NETON_REGISTRY_OK"]),
     ):
         args = [] if script == "consul_contract.py" else [str(binary.resolve())]
@@ -61,10 +68,12 @@ def run(binary, output):
         result = subprocess.run([sys.executable, "-Bu", str(root / script), *args],
                                 stdout=subprocess.PIPE, text=True, timeout=300)
         seen = [m for m in markers if any(line.startswith(m) for line in result.stdout.splitlines())]
+        evidence = [json.loads(line.removeprefix("B5_EVIDENCE ")) for line in result.stdout.splitlines()
+                    if line.startswith("B5_EVIDENCE ")]
         report["checks"].append(dict(driver=script, elapsed=round(time.monotonic() - start, 3),
-                                     markers=seen, exit=result.returncode))
+                                     markers=seen, evidence=evidence, exit=result.returncode))
         output.write_text(json.dumps(report, indent=2))
-        if result.returncode or seen != markers:
+        if result.returncode or seen != markers or (args and len(evidence) != 1):
             raise RuntimeError(f"{script} failed or missing required evidence")
         print(script, seen, flush=True)
     report["passed"] = True

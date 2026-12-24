@@ -18,7 +18,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener
 
 from consul_contract import local_ports
-from discovery_tck import precedence_and_rejection
+from discovery_tck import precedence_and_rejection, require_redacted
 
 
 PREFIX = "/v1/kv/neton/config/fixture/test/"
@@ -205,7 +205,7 @@ def run(binary, stack, work):
             try:
                 until(lambda: call(url, "/state"), f"{label} ready")
             except AssertionError as error:
-                raise AssertionError(log.read_text(errors="replace")) from error
+                raise AssertionError(f"{label} did not become ready") from error
         return process, url, log
 
     def state(node):
@@ -226,7 +226,8 @@ def run(binary, stack, work):
     stack.callback(p2.close)
     a, b = precedence_and_rejection(
         publish, lambda label, lane, *args: instance(label, (p1, p2)[lane], *args),
-        state, applied, lambda node: stop(node[0]), until, lambda node: len(lines(node, "rejected")))
+        state, applied, lambda node: stop(node[0]), until,
+        lambda node, release: call(node[1], "/diagnostic?detail=1") == f"REMOTE|A|REJECTED|{release}|true")
     disabled_proxy = FaultProxy(origin)
     stack.callback(disabled_proxy.close)
     local = instance("local", disabled_proxy, enabled=False)
@@ -407,6 +408,8 @@ def run(binary, stack, work):
     publish("Restart", "restarted", "cold1")
     for node in (a, b):
         until(lambda: lines(node, "pending_restart"), "pending restart")
+        until(lambda: call(node[1], "/diagnostic?detail=1") == "REMOTE|R|PENDING_RESTART|Restart|false",
+              "pending version visible separately from active version")
         assert state(node)[:4] == ["R", "a", "a", "cold0"]
     stop(a[0])
     new_a = instance("one-restarted", p1)
@@ -441,6 +444,29 @@ def run(binary, stack, work):
     denied_start = instance("cache-denied", p2, ready=False)
     assert denied_start[0].wait(10) != 0
     print("B5_CACHE_OK")
+    p2.failure_status = None
+    marker = secrets.token_hex(20)
+    reader = instance("redaction", p2, override=marker)
+    assert state(reader)[4] == marker
+    publish("InvalidProbe", marker, cold="cold1", defect="validate")
+    until(lambda: call(reader[1], "/diagnostic?detail=1") ==
+          "REMOTE|Watched|REJECTED|InvalidProbe|true", "invalid probe rejected")
+    publish("Recovered", "fresh", cold="cold1")
+    applied(reader, "Recovered")
+    applied(new_a, "Recovered")
+    assert state(reader)[4] != state(new_a)[4]
+    for node in (reader, new_a):
+        assert call(node[1], "/diagnostic?detail=1") == "REMOTE|Recovered|CURRENT|Recovered|false"
+    stop(reader[0])
+    require_redacted([log.read_text(errors="replace") for log in work.glob("*/output")],
+                     (marker, token, admin, cache_key))
+    assert all(path.startswith(PREFIX) for lane in (p1, p2) for path in lane.paths)
+    print("B5_EVIDENCE " + json.dumps({
+        "disabled": len(disabled_proxy.paths), "lanes": [len(p1.paths), len(p2.paths)],
+        "commits": [[row["release"] for row in lines(node, "applied")] for node in (a, b)],
+        "redacted": True,
+    }))
+    print("B5_DIAGNOSTICS_OK")
 
 
 if __name__ == "__main__":

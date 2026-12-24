@@ -1,6 +1,12 @@
 package neton.http.discovery
 
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import neton.http.client.HttpClientResponse
+import neton.http.client.IpAddress
 import neton.core.http.HttpHeaders
 import neton.http.client.HttpClientMethod
 import neton.http.client.HttpClientStreamChunk
@@ -32,6 +38,36 @@ class ConsulServiceCatalogTest {
         val transport = client("[]", HttpHeaders.of("X-Consul-Results-Filtered-By-ACLs" to "true"))
         assertFailsWith<IllegalStateException> { ConsulServiceCatalog(ORIGIN, "orders", transport).passingInstances() }
         assertEquals(emptyList(), ConsulServiceCatalog(ORIGIN, "orders", client("[]")).passingInstances())
+    }
+
+    @Test fun refusedRegistrationJoinsWorkerAndLeavesBorrowedClientUsable() = runTest {
+        withContext(Dispatchers.Default) {
+            val transport = client("[]")
+                .on(HttpClientMethod.Put, "$ORIGIN/v1/agent/service/register") {
+                    HttpClientResponse(403, HttpHeaders.EMPTY, "")
+                }
+                .on(HttpClientMethod.Put, "$ORIGIN/v1/agent/service/deregister/") {
+                    HttpClientResponse(200, HttpHeaders.EMPTY, "")
+                }
+            val lease = ConsulServiceRegistration(ORIGIN, "orders", "node", IpAddress.parse("127.0.0.1")!!,
+                8080, transport, ttlSeconds = 30)
+            try {
+                lease.start()
+                assertEquals(0, transport.recorded.size)
+                lease.onServing()
+                withTimeout(5_000) { lease.status.first { it == ConsulRegistrationStatus.UNAVAILABLE } }
+            } finally {
+                lease.stop()
+            }
+            lease.onServing()
+            assertEquals(ConsulRegistrationStatus.STOPPED, lease.status.value)
+            assertEquals(false, transport.isClosed)
+            assertEquals(emptyList(), ConsulServiceCatalog(ORIGIN, "orders", transport).passingInstances())
+            assertEquals(listOf("register", "deregister", "orders"), transport.recorded.map {
+                it.url.substringBefore('?').removeSuffix("/${lease.instanceId}").substringAfterLast('/')
+            })
+            transport.close()
+        }
     }
 
     private companion object { const val ORIGIN = "http://127.0.0.1:8500" }

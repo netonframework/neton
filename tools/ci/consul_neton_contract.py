@@ -48,10 +48,6 @@ def child(work, name, command, env=None):
         process = subprocess.Popen(command, cwd=work, env=env, stdout=output, stderr=subprocess.STDOUT)
         try:
             yield process
-        except BaseException:
-            output.seek(0)
-            print(output.read()[-3_000:], flush=True)
-            raise
         finally:
             if process.poll() is None:
                 process.terminate()
@@ -63,21 +59,26 @@ def child(work, name, command, env=None):
 
 
 @contextmanager
-def interrupted_agent(consul):
+def interrupted_agent(consul, events, hold_withdrawal=False):
     offline, withdrawing, released = Event(), Event(), Event()
 
     class Proxy(BaseHTTPRequestHandler):
-        def do_PUT(self):
+        def forward(self):
+            kind = next((label for prefix, label in (
+                ("/v1/health/", "discover"), ("/v1/agent/service/register", "register"),
+                ("/v1/agent/check/pass/", "renew"), ("/v1/agent/service/deregister/", "withdraw")
+            ) if self.path.startswith(prefix)), "unexpected")
+            events.append(kind)
             if offline.is_set():
                 self.close_connection = True
                 return
             try:
                 body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
-                reply = call(consul, self.path, "PUT", self.headers.get("X-Consul-Token"), body)
+                reply = call(consul, self.path, self.command, self.headers.get("X-Consul-Token"), body or None)
                 status = 200
             except HTTPError as error:
                 status, reply = error.code, b""
-            if status == 200 and "/service/deregister/" in self.path:
+            if hold_withdrawal and status == 200 and "/service/deregister/" in self.path:
                 withdrawing.set()
                 released.wait(2)
             try:
@@ -87,6 +88,8 @@ def interrupted_agent(consul):
                 self.wfile.write(reply)
             except OSError:
                 pass
+
+        do_GET = do_PUT = forward
 
         def log_message(self, *_):
             pass
@@ -141,7 +144,10 @@ def main():
         else:
             raise AssertionError("Consul accepted a write with the reader credential")
 
-        proxy, offline, withdrawing, released = stack.enter_context(interrupted_agent(consul))
+        events = {role: [] for role in ("writer", "reader", "both", "replacement")}
+        proxy, offline, withdrawing, released = stack.enter_context(interrupted_agent(consul, events["writer"], True))
+        reader_proxy = stack.enter_context(interrupted_agent(consul, events["reader"]))[0]
+        both_proxy = stack.enter_context(interrupted_agent(consul, events["both"]))[0]
 
         def start_instance(name, target, discover=True):
             with socket.socket() as reservation:
@@ -153,7 +159,7 @@ def main():
             if target:
                 env.update(FIXTURE_CONSUL=target, FIXTURE_INSTANCE=name, FIXTURE_TOKEN=write)
             if discover:
-                env.update(FIXTURE_CATALOG=consul, FIXTURE_READ_TOKEN=read)
+                env.update(FIXTURE_CATALOG=target or reader_proxy, FIXTURE_READ_TOKEN=read)
             proc = stack.enter_context(child(work, name, [str(executable), "--server.host=127.0.0.1"], env))
             expected = b"|PASSING" if target else b"|DISABLED"
             until(lambda: call(origin, "/state").endswith(expected), "Neton registration " + name)
@@ -162,7 +168,7 @@ def main():
         a, worker_a, id_a = start_instance("a", proxy, discover=False)
         reader, _, _ = start_instance("reader", None)
         until(lambda: call(reader, "/catalog").decode() == id_a, "read-only discovery of writer-only instance")
-        b, _, id_b = start_instance("b", consul)
+        b, _, id_b = start_instance("b", both_proxy)
         until(lambda: passing(read) == {id_a, id_b}, "both instances passing")
         until(lambda: set(call(b, "/catalog").decode().split(",")) == {id_a, id_b}, "Neton catalog sees both")
         offline.set()
@@ -192,10 +198,17 @@ def main():
                 released.set()
         if worker_a.wait(timeout=5) != 0 or passing(read) != {id_b}:
             raise AssertionError("Rolling termination did not preserve the remaining instance")
-        _, _, id_new = start_instance("a", proxy)
+        replacement = stack.enter_context(interrupted_agent(consul, events["replacement"]))[0]
+        _, _, id_new = start_instance("a", replacement)
         if id_a == id_new:
             raise AssertionError("Rolling replacement reused the previous lease identity")
         until(lambda: passing(read) == {id_new, id_b}, "replacement joined independently")
+    assert set(events["writer"]) == {"register", "renew", "withdraw"}
+    assert events["writer"][-1] == "withdraw"
+    assert set(events["reader"]) == {"discover"}
+    assert set(events["both"]) == {"register", "renew", "discover", "withdraw"}
+    assert all("unexpected" not in sequence for sequence in events.values())
+    print("B5_EVIDENCE " + json.dumps(events))
     print("CONSUL_NETON_REGISTRY_OK")
 
 

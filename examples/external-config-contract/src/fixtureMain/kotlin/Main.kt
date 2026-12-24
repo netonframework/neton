@@ -55,7 +55,12 @@ fun main(args: Array<String>) {
             routing {
                 get("/diagnostic") { ctx ->
                     val status = external?.status()
-                    ctx.response.text(status?.let { "${it.origin}|${it.active}|${it.health}" } ?: "LOCAL")
+                    ctx.response.text(status?.let {
+                        val summary = "${it.origin}|${it.active}|${it.health}"
+                        if (ctx.request.queryParams["detail"] == "1") {
+                            "$summary|${it.observed}|${it.retryMillis != null}"
+                        } else summary
+                    } ?: "LOCAL")
                 }
                 get("/state") { ctx ->
                     val snapshot = external?.snapshot()

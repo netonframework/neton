@@ -2,6 +2,8 @@ package neton.core.config
 
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.delay
 import kotlin.test.*
@@ -60,6 +62,74 @@ class ConfigRecoveryTest {
             override suspend fun readRelease(release: String): Map<String,String> = throw ConfigUnavailable()
         }
         assertFailsWith<IllegalStateException> { config(ConfigSourcePolicy(broken, Cache())).initialize() }
+    }
+
+    @Test fun reconnectReadsLatestAndStopJoinsBothBlockedReaders() = runTest {
+        var id = "A"
+        var connections = 0
+        var subscribers = 0
+        var readers = 0
+        val hints = flow<Unit> {
+            if (++connections == 1) error("offline")
+            subscribers++
+            try {
+                awaitCancellation()
+            } finally { subscribers-- }
+        }
+        val source = object : ExternalConfigSource {
+            override suspend fun currentRelease() = id
+            override suspend fun readRelease(release: String): Map<String, String> {
+                if (release != "D") return files
+                readers++
+                try {
+                    awaitCancellation()
+                } finally { readers-- }
+            }
+        }
+        val runtime = config(ConfigSourcePolicy(source, changes = hints))
+        runtime.initialize()
+        runtime.start(this)
+        try {
+            delay(10)
+            id = "B"
+            delay(100)
+            id = "C"
+            delay(950)
+            assertEquals("C", runtime.status().active)
+            assertEquals(1, subscribers)
+            id = "D"
+            delay(1010)
+            assertEquals(1, readers)
+        } finally {
+            runtime.stop()
+        }
+        assertEquals(0, readers)
+        assertEquals(0, subscribers)
+        assertEquals("C", runtime.snapshot().release)
+    }
+
+    @Test fun publicationAndHealthAgreeEvenWhenPersistenceFails() = runTest {
+        val source = Source().apply { failure = null }
+        lateinit var runtime: ExternalConfig
+        val recorded = mutableListOf<Pair<String, String>>()
+        val cache = object : ConfigReleaseCache {
+            override fun restore(): Nothing = error("unused")
+            override fun store(release: String, files: Map<String, String>) {
+                recorded += runtime.snapshot().release to runtime.status().active
+                if (release == "two") error("private-marker")
+            }
+        }
+        runtime = config(ConfigSourcePolicy(source, cache))
+        runtime.initialize()
+        runtime.start(this)
+        try {
+            source.id = "two"
+            delay(1010)
+            assertEquals(listOf("one" to "one", "two" to "two"), recorded)
+            assertTrue(runtime.status().cacheWriteFailed)
+            assertFalse("private-marker" in runtime.status().toString())
+            assertEquals(ConfigHealth.CURRENT, runtime.status().health)
+        } finally { runtime.stop() }
     }
 
     @Test fun hintsRecheckAndPollingRepairsMissedNotifications() = runTest {

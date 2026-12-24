@@ -13,6 +13,8 @@ import neton.core.http.HttpHeaders
 import neton.http.client.HttpClient
 import neton.http.client.HttpAttemptOverloaded
 import neton.http.client.DiscoveredHttpClient
+import neton.http.client.ServiceDiscoveryDenied
+import neton.http.client.ServiceAddressesUnavailable
 import neton.http.client.HttpClientBody
 import neton.http.client.HttpClientConfig
 import neton.http.client.HttpClientError
@@ -36,6 +38,7 @@ import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
@@ -333,6 +336,54 @@ class NetonStreamHttpClientTest {
             }
         } finally {
             client.close()
+            origin.stop()
+        }
+    }
+
+    @Test
+    fun warmTlsPoolCannotBypassDenialEmptyOrStaleExpiry() = runBlocking {
+        val origin = TestOrigin.start(identity, alpn = listOf("http/1.1"))
+        val clock = TestTimeSource()
+        val available = listOf(IpAddress.parse("127.0.0.1")!!)
+        var resolve: () -> List<IpAddress> = { available }
+        val directory = ServiceAddressDirectory({ resolve() }, 1.seconds, 2.seconds, 1.seconds, 1.seconds, clock)
+        val base = "https://localhost:${origin.port}"
+        val service = DiscoveredHttpClient(base, directory, HttpClientProvider { client(block = it) },
+            OutboundAddressPolicy(allowedHosts = setOf("localhost")))
+        try {
+            withTimeout(20_000) {
+                suspend fun accepted(path: String) {
+                    assertEquals(200, service.request(get("$base$path")).statusCode)
+                    assertEquals(path, origin.seen.receive().path)
+                }
+                accepted("/prime")
+                resolve = { error("partition") }
+                clock += 1.seconds
+                accepted("/within-grace")
+                assertTrue(directory.status().stale)
+                clock += 2.seconds
+                assertFailsWith<ServiceAddressesUnavailable> { service.request(get("$base/expired")) }
+                assertTrue(directory.status().expired)
+                resolve = { available }
+                clock += 1.seconds
+                accepted("/recovered")
+                resolve = { throw ServiceDiscoveryDenied() }
+                clock += 1.seconds
+                assertFailsWith<ServiceDiscoveryDenied> { service.request(get("$base/denied")) }
+                resolve = { error("partition") }
+                clock += 1.seconds
+                assertFailsWith<ServiceDiscoveryDenied> { service.request(get("$base/still-denied")) }
+                resolve = { emptyList() }
+                clock += 1.seconds
+                assertFailsWith<ServiceAddressesUnavailable> { service.request(get("$base/empty")) }
+                assertFalse(directory.status().denied)
+                resolve = { available }
+                clock += 1.seconds
+                accepted("/restored")
+                assertTrue(origin.seen.tryReceive().isFailure)
+            }
+        } finally {
+            service.close()
             origin.stop()
         }
     }

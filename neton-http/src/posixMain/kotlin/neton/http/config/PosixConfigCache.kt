@@ -34,7 +34,10 @@ class PosixConfigCache(
         Crypto.hmac(DigestAlgorithm.SHA256, secret, bytes, it)
     }
 
-    override fun store(release: String, files: Map<String, String>) {
+    override fun store(release: String, files: Map<String, String>) =
+        replace(release, files) {}
+
+    internal fun replace(release: String, files: Map<String, String>, beforeRename: () -> Unit) {
         require(files.keys == allowed)
         val body = buildJsonObject {
             put("scope", scope)
@@ -49,6 +52,7 @@ class PosixConfigCache(
             val fd = mkstemp(template)
             check(fd >= 0)
             var closed = false
+            var committed = false
             try {
                 bytes.usePinned { pinned ->
                     var offset = 0
@@ -61,10 +65,12 @@ class PosixConfigCache(
                 check(fsync(fd) == 0)
                 closed = true
                 check(close(fd) == 0)
+                beforeRename()
                 check(rename(template.toKString(), path) == 0)
+                committed = true
             } finally {
                 if (!closed) close(fd)
-                unlink(template.toKString())
+                if (!committed) unlink(template.toKString())
             }
         }
     }
