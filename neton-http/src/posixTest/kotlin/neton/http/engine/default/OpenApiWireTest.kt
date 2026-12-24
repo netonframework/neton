@@ -17,6 +17,9 @@ import neton.core.http.HttpContext
 import neton.core.http.HttpMethod
 import neton.core.interfaces.RouteDefinition
 import neton.core.interfaces.RouteHandler
+import neton.http.adapter.AuthenticationFailure
+import neton.http.adapter.OpenApiProfile
+import neton.http.adapter.assembleOpenApiRoutes
 import neton.http.adapter.controllerOpenApiOperation
 import neton.http.adapter.OpenApiResponse
 import neton.http.adapter.OpenApiOperation
@@ -30,6 +33,37 @@ import kotlin.test.assertEquals
 class OpenApiWireTest {
     @Serializable
     data class Reply(@SerialName("display_name") val name: String, val count: Int = 0)
+
+    @Test fun explicitRawExceptionUsesItsOwnStatusAndMediaType() = runBlocking {
+        val routes = listOf(get("/invalid") {
+            throw neton.core.http.RawResponseException(422, """{"reason":"invalid"}""", "application/problem+json")
+        })
+        val mounted = mountRoutes(routes, emptySet(), emptyMap())
+        val endpoint = mounted.single().endpoint
+        assertFails { controllerOpenApiOperation(mounted.single(), "invalid") }
+        val schema = buildJsonObject {
+            put("type", "object")
+            put("const", buildJsonObject { put("reason", "invalid") })
+        }
+        val error = OpenApiResponse("Invalid", mapOf("application/problem+json" to schema))
+        val operation = OpenApiOperation(endpoint, "invalid", emptyList(), mapOf(422 to error))
+        val doc = renderOpenApiDocument("Raw", "1", mounted, emptyMap(), listOf(operation), emptyMap())
+        val responses = doc.getValue("paths").jsonObject.getValue("/invalid").jsonObject
+            .getValue("get").jsonObject.getValue("responses").jsonObject
+        assertEquals(setOf("422"), responses.keys)
+        val server = startServer(routes)
+        try {
+            val client = RawClient(server.port)
+            try {
+                client.send(getRequest("/invalid"))
+                val response = client.readResponse()
+                val media = response.header("Content-Type")!!.substringBefore(';')
+                val declared = responses.getValue(response.status.toString()).jsonObject.getValue("content")
+                    .jsonObject.getValue(media).jsonObject.getValue("schema").jsonObject
+                assertEquals(declared.getValue("const"), Json.parseToJsonElement(response.text))
+            } finally { client.close() }
+        } finally { server.stop() }
+    }
 
     @Test fun committedRawAndFailedStreamDoNotAcquireAnEnvelope() = runBlocking {
         val codec = Json { encodeDefaults = true }
@@ -118,6 +152,7 @@ class OpenApiWireTest {
     }
 
     @Test
+    @OptIn(neton.core.annotations.InternalNetonApi::class)
     fun jsonEnvelopeAndMediaTypeMatchTheDocumentOverHttp1() = runBlocking {
         val responseCodec = Json { encodeDefaults = true }
         val route = RouteDefinition("/contract", HttpMethod.GET, object : RouteHandler, ControllerWireMetadata {
@@ -131,7 +166,37 @@ class OpenApiWireTest {
         val operation = controllerOpenApiOperation(mounted.single(), "contract.get")
         val document = renderOpenApiDocument("Contract", "1", mounted, emptyMap(), listOf(operation), emptyMap())
         val protected = route.copy(pattern = "/protected", allowAnonymous = false, requireAuth = true)
-        val server = startServer(listOf(route, protected), setup = {
+        val custom = protected.copy(pattern = "/challenge")
+        val secured = listOf(protected, custom)
+        val endpoints = mountRoutes(secured, emptySet(), emptyMap()).map { it.endpoint }
+        val problem = buildJsonObject { put("type", "string"); put("const", "login required") }
+        val profile = OpenApiProfile(neton.core.interfaces.ConfiguredRouteGroups(emptySet()),
+            neton.core.interfaces.RouteGroupMounts(emptyMap()), neton.core.interfaces.RouteGroupSecurityConfigs(emptyMap()),
+            securityEnabled = true,
+            securitySchemes = mapOf("token" to buildJsonObject { put("type", "http"); put("scheme", "bearer") }),
+            securityBindings = endpoints.associateWith { listOf(mapOf("token" to emptyList<String>())) },
+            authenticationFailures = mapOf(endpoints.first { it.pattern == "/protected" } to AuthenticationFailure.Default,
+                endpoints.first { it.pattern == "/challenge" } to AuthenticationFailure.Raw(403, "text/plain", problem)))
+        fun responses(path: String, config: OpenApiProfile = profile) =
+            assembleOpenApiRoutes("Contract", "1", secured, config).getValue("paths").jsonObject.getValue(path)
+                .jsonObject.getValue("get").jsonObject.getValue("responses").jsonObject
+        assertEquals(setOf("200", "401"), responses("/protected").keys)
+        assertEquals(setOf("200", "403"), responses("/challenge").keys)
+        assertEquals(setOf("200"), responses("/challenge", profile.copy(authenticationFailures = emptyMap())).keys)
+        assertFails { responses("/protected", profile.copy(securityEnabled = false)) }
+        assertFails { responses("/protected", profile.copy(authenticationFailures =
+            endpoints.associateWith { AuthenticationFailure.Raw(200, "text/plain", problem) })) }
+        assertFails { responses("/protected", profile.copy(authenticationFailures =
+            endpoints.associateWith { AuthenticationFailure.Raw(401, "text/plain; charset=utf-8", problem) })) }
+        assertFails { responses("/protected", profile.copy(securityBindings = emptyMap())) }
+        val head = listOf(protected.copy(method = HttpMethod.HEAD))
+        val headKey = mountRoutes(head, emptySet(), emptyMap()).single().endpoint
+        val headProfile = profile.copy(securityBindings = mapOf(headKey to profile.securityBindings.values.first()),
+            authenticationFailures = mapOf(headKey to AuthenticationFailure.Default))
+        val headResponses = assembleOpenApiRoutes("Contract", "1", head, headProfile).getValue("paths").jsonObject
+            .getValue("/protected").jsonObject.getValue("head").jsonObject.getValue("responses").jsonObject
+        assertTrue("content" !in headResponses.getValue("401").jsonObject)
+        val server = startServer(listOf(route, protected, custom), setup = {
             // Unrelated application JSON settings must not rewrite an explicitly bound response codec.
             bind(Json::class, Json { encodeDefaults = false; ignoreUnknownKeys = true })
             bind(neton.core.interfaces.SecurityConfiguration::class, neton.core.interfaces.SecurityConfiguration(
@@ -139,6 +204,9 @@ class OpenApiWireTest {
                 authenticationContext = neton.core.mock.MockAuthenticationContext(),
                 defaultAuthenticator = object : neton.core.interfaces.Authenticator {
                     override val name = "absent"
+                    override fun unauthenticatedResponse(context: neton.core.interfaces.RequestContext) =
+                        if (context.path == "/challenge") neton.core.http.RawResponseException(403, "login required", "text/plain")
+                        else null
                     override suspend fun authenticate(context: neton.core.interfaces.RequestContext) = null
                 }
             ))
@@ -154,6 +222,19 @@ class OpenApiWireTest {
                 assertEquals(JsonPrimitive(neton.core.http.NetonErrorCode.AUTH_REQUIRED), error["code"])
                 assertEquals(kotlinx.serialization.json.JsonNull, error["data"])
                 assertTrue("display_name" !in rejection.text)
+                val schema = responses("/protected").getValue(rejection.status.toString()).jsonObject
+                    .getValue("content").jsonObject.getValue("application/json").jsonObject.getValue("schema").jsonObject
+                val props = schema.getValue("properties").jsonObject
+                assertEquals(error["code"], props.getValue("code").jsonObject["const"])
+                assertTrue(props.keys.containsAll(error.keys))
+                assertTrue(schema.getValue("required").jsonArray.all { it in error.keys.map(::JsonPrimitive) })
+                denied.send(getRequest("/challenge"))
+                val raw = denied.readResponse()
+                assertEquals(403, raw.status)
+                val media = raw.header("Content-Type")!!.substringBefore(';')
+                val actual = responses("/challenge").getValue(raw.status.toString()).jsonObject
+                    .getValue("content").jsonObject.getValue(media).jsonObject.getValue("schema").jsonObject
+                assertEquals(JsonPrimitive(raw.text), actual["const"])
             } finally { denied.close() }
             val client = RawClient(server.port)
             try {

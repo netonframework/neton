@@ -764,14 +764,16 @@ jobs:
           distribution: temurin
           java-version: "17"
           cache: gradle
+      - name: Link Redis tests before touching the fixture
+        env:
+          NETON_CENTRAL_MAX_ATTEMPTS: '6'
+        run: bash tools/ci/retry-gradle-central.sh "$RUNNER_TEMP/redis-gradle" --redis-link-only
       - name: Redis batch contracts against a real server
         shell: bash
         env:
           NETON_TEST_REDIS_REQUIRED: "true"
           NETON_TEST_REDIS_PORT: "16387"
-        run: |
-          bash tools/ci/retry-gradle-central.sh "$RUNNER_TEMP/redis-gradle" \
-            ./gradlew --no-daemon --console=plain --warning-mode=fail -Pnetonstream.local=false :neton-redis:linuxX64Test
+        run: ./gradlew --no-daemon --console=plain --warning-mode=fail -Pnetonstream.local=false :neton-redis:linuxX64Test
       - name: Verify Redis executed against the real server
         run: python3 tools/ci/verify-integration-report.py neton-redis/build/test-results/linuxX64Test redis
       - name: Retain Redis test reports
@@ -978,9 +980,7 @@ jobs:
           fi
           bash tools/ci/checkout-protocols.sh
           trap 'grep -hE "^> Task :[^ ]+ FAILED$|Received status code 429 from server" "$RUNNER_TEMP/release-gradle-"*.log | sed -E "s/.*Received status code 429 from server.*/HTTP 429 during dependency resolution/" | sort -u | head -10 | sed "s/^/::error::/"' ERR
-          bash tools/ci/retry-gradle-central.sh "$RUNNER_TEMP/release-gradle" \
-            ./gradlew --no-daemon -Pnetonstream.local=true -Pneton.database.driver=postgres \
-            :examples:durable-dc03:linkReleaseExecutableLinuxX64
+          NETON_CENTRAL_MAX_ATTEMPTS=6 bash tools/ci/retry-gradle-central.sh "$RUNNER_TEMP/release-gradle" --release-link-only
       - name: DC-45 paired PostgreSQL and wire turns
         shell: bash
         run: |

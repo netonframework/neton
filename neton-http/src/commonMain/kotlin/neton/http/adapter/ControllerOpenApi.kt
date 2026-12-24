@@ -105,7 +105,7 @@ internal fun controllerOpenApiOperation(
     val responses = mutableMapOf(200 to OpenApiResponse(overrides.find { it.status == 200 }?.description ?: "OK", content))
     if (rejectionCodes.isNotEmpty() && mounted.endpoint.method != HttpMethod.HEAD) {
         val description = overrides.find { it.status == 400 }?.description ?: "Invalid request"
-        responses[400] = OpenApiResponse(description, mapOf("application/json" to validationEnvelope(rejectionCodes)))
+        responses[400] = OpenApiResponse(description, mapOf("application/json" to errorEnvelopeSchema(rejectionCodes)))
     }
     return OpenApiOperation(mounted.endpoint, docs?.id?.takeIf(String::isNotBlank) ?: operationId, parameters,
         responses, request, security, docs)
@@ -211,7 +211,7 @@ internal fun controllerJsonSchema(
 }
 
 /** BufferedHttpDispatcher catches ValidationException and uses ApiEnvelope.error. */
-private fun validationEnvelope(codes: List<Int>): JsonObject = buildJsonObject {
+internal fun errorEnvelopeSchema(codes: List<Int>): JsonObject = buildJsonObject {
     val string = scalarSchema("kotlin.String")
     put("type", "object")
     put("required", JsonArray(listOf("code", "message", "data").map(::JsonPrimitive)))

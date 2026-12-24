@@ -71,7 +71,14 @@ class GradleCentralRetryTest(unittest.TestCase):
                 slept = case / "delays"
                 self.assertEqual(slept.read_text().splitlines() if slept.exists() else [], delays)
 
-    def test_durable_link_retry_never_replays_tests(self):
+    def test_link_retry_never_replays_tests(self):
+        for flag, task in (("--durable-link-only", ":neton-durable:linkDebugTestLinuxX64"),
+                           ("--redis-link-only", ":neton-redis:linkDebugTestLinuxX64"),
+                           ("--release-link-only", ":examples:durable-dc03:linkReleaseExecutableLinuxX64")):
+            with self.subTest(flag=flag):
+                self.check_link_only(flag, task)
+
+    def check_link_only(self, flag, task):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             wrapper = root / "gradlew"
@@ -85,8 +92,8 @@ echo "Could not GET 'https://repo.maven.apache.org/maven2/example.pom'. Received
 exit 7
 """)
             wrapper.chmod(0o700)
-            command = ["bash", "-c", 'sleep() { :; }; source "$1" link --durable-link-only "${@:2}"',
-                       "fixture", str(SCRIPT.resolve())]
+            command = ["bash", "-c", 'sleep() { :; }; source "$1" link "${@:2}"',
+                       "fixture", str(SCRIPT.resolve()), flag]
             env = dict(os.environ, NETON_CENTRAL_MAX_ATTEMPTS="2")
             subprocess.run(command, cwd=root, env=env, check=True, capture_output=True, timeout=5)
             denied = subprocess.run(command + [":neton-saga:linuxX64Test"], cwd=root, env=env, capture_output=True)
@@ -94,5 +101,5 @@ exit 7
             calls = (root / "calls").read_text().splitlines()
             self.assertEqual(len(calls), 2)
             self.assertEqual(calls[0], calls[1])
-            self.assertIn(":neton-durable:linkDebugTestLinuxX64", calls[0])
+            self.assertIn(task, calls[0])
             self.assertNotIn(":linuxX64Test", calls[0])

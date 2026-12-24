@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Only the two read-only transport dependency checks may start before a retry. The explicitly
-# selected Durable link invocation has no test tasks or external fixtures.
+# Only the two read-only transport dependency checks may start before a retry. Explicitly
+# allowlisted link tasks never run tests or touch external fixtures.
 set -euo pipefail
 if (( $# < 2 )); then
   echo "Usage: retry-gradle-central.sh LOG_PREFIX COMMAND [ARGS...]" >&2
@@ -21,6 +21,14 @@ if [[ "$1" == --durable-link-only ]]; then
   set -- ./gradlew --no-daemon --console=plain -I tools/ci/require-published-dependencies.init.gradle \
     -Pnetonstream.local=false -Pneton.database.driver=postgres \
     :examples:durable-dc03:linkDebugExecutableLinuxX64 :neton-saga:linkDebugTestLinuxX64 :neton-durable:linkDebugTestLinuxX64
+  link_only=true
+elif [[ "$1" == --redis-link-only || "$1" == --release-link-only ]]; then
+  [[ "$#" == 1 ]] || { echo "No extra tasks allowed with $1" >&2; exit 2; }
+  if [[ "$1" == --redis-link-only ]]; then
+    set -- ./gradlew --no-daemon --console=plain --warning-mode=fail -Pnetonstream.local=false :neton-redis:linkDebugTestLinuxX64
+  else
+    set -- ./gradlew --no-daemon --console=plain -Pnetonstream.local=true -Pneton.database.driver=postgres :examples:durable-dc03:linkReleaseExecutableLinuxX64
+  fi
   link_only=true
 fi
 for ((attempt = 1; attempt <= max_attempts; attempt++)); do

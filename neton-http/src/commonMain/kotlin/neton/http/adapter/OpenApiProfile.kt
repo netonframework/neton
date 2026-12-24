@@ -11,6 +11,13 @@ import neton.core.interfaces.RouteGroupSecurityConfigs
 import neton.core.module.ContractRouteContributor
 import neton.core.module.ModuleInitializer
 
+/** Explicit wire contract for missing credentials. A scheme alone says nothing about the challenge. */
+@InternalNetonApi
+sealed interface AuthenticationFailure {
+    data object Default : AuthenticationFailure
+    data class Raw(val status: Int, val mediaType: String, val schema: JsonObject) : AuthenticationFailure
+}
+
 /** Resolved inputs for export; these are the same typed mount and security values used by dispatch. */
 @InternalNetonApi
 data class OpenApiProfile(
@@ -21,6 +28,7 @@ data class OpenApiProfile(
     val securitySchemes: Map<String, JsonObject> = emptyMap(),
     val securityBindings: Map<RouteEndpoint, List<Map<String, List<String>>>> = emptyMap(),
     val exclusions: Map<RouteEndpoint, String> = emptyMap(),
+    val authenticationFailures: Map<RouteEndpoint, AuthenticationFailure> = emptyMap(),
 )
 
 @InternalNetonApi
@@ -75,12 +83,32 @@ fun assembleOpenApiRoutes(
     require(exposed.map { it.endpoint }.containsAll(profile.securityBindings.keys)) {
         "NETON_OPENAPI_SECURITY: mapping for a missing or excluded endpoint"
     }
+    require(profile.securityBindings.keys.containsAll(profile.authenticationFailures.keys)) {
+        "NETON_OPENAPI_CHALLENGE: missing security binding"
+    }
     val operations = exposed.map { route ->
         val binding = profile.securityBindings[route.endpoint]
         check(!profile.securityEnabled || binding != null) {
             "NETON_OPENAPI_SECURITY: unresolved effective authentication for ${route.endpoint}"
         }
-        controllerOpenApiOperation(route, operationId(route.endpoint), binding)
+        val operation = controllerOpenApiOperation(route, operationId(route.endpoint), binding)
+        val failure = profile.authenticationFailures[route.endpoint] ?: return@map operation
+        val group = route.endpoint.group?.let(profile.groupSecurity.configs::get)
+        require(profile.securityEnabled && neton.http.routeAuthentication(route.route, group) == neton.http.RouteAuthentication.REQUIRED) {
+            "NETON_OPENAPI_CHALLENGE: authentication is not required for ${route.endpoint}"
+        }
+        val challenge = when (failure) {
+            AuthenticationFailure.Default -> AuthenticationFailure.Raw(401, "application/json",
+                errorEnvelopeSchema(listOf(neton.core.http.NetonErrorCode.AUTH_REQUIRED)))
+            is AuthenticationFailure.Raw -> failure
+        }
+        require(challenge.status in 400..499 && challenge.status !in operation.responses &&
+            challenge.mediaType.matches(Regex("[A-Za-z0-9.+_-]+/[A-Za-z0-9.+_-]+")) && challenge.schema.isNotEmpty()) {
+            "NETON_OPENAPI_CHALLENGE: invalid or conflicting response for ${route.endpoint}"
+        }
+        val content = if (route.endpoint.method == neton.core.http.HttpMethod.HEAD) emptyMap()
+            else mapOf(challenge.mediaType to challenge.schema)
+        operation.copy(responses = operation.responses + (challenge.status to OpenApiResponse("Authentication required", content)))
     }
     return renderOpenApiDocument(title, version, mounted, profile.groupSecurity.configs,
         operations, exclusions, profile.securitySchemes)
