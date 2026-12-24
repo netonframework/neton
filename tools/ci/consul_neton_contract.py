@@ -142,18 +142,25 @@ def main():
 
         proxy, offline, withdrawing, released = stack.enter_context(interrupted_agent(consul))
 
-        def start_instance(name, target):
+        def start_instance(name, target, discover=True):
             with socket.socket() as reservation:
                 reservation.bind(("127.0.0.1", 0))
                 port = reservation.getsockname()[1]
             origin = f"http://127.0.0.1:{port}"
-            env = dict(os.environ, FIXTURE_REGISTRY="1", FIXTURE_PORT=str(port), FIXTURE_CONSUL=target,
-                       FIXTURE_CATALOG=consul, FIXTURE_READ_TOKEN=read, FIXTURE_INSTANCE=name, FIXTURE_TOKEN=write)
+            env = {k: v for k, v in os.environ.items() if not k.startswith("FIXTURE_")}
+            env.update(FIXTURE_REGISTRY="1", FIXTURE_PORT=str(port))
+            if target:
+                env.update(FIXTURE_CONSUL=target, FIXTURE_INSTANCE=name, FIXTURE_TOKEN=write)
+            if discover:
+                env.update(FIXTURE_CATALOG=consul, FIXTURE_READ_TOKEN=read)
             proc = stack.enter_context(child(work, name, [str(executable), "--server.host=127.0.0.1"], env))
-            until(lambda: call(origin, "/state").endswith(b"|PASSING"), "Neton registration " + name)
+            expected = b"|PASSING" if target else b"|DISABLED"
+            until(lambda: call(origin, "/state").endswith(expected), "Neton registration " + name)
             return origin, proc, call(origin, "/state").decode().split("|")[0]
 
-        a, worker_a, id_a = start_instance("a", proxy)
+        a, worker_a, id_a = start_instance("a", proxy, discover=False)
+        reader, _, _ = start_instance("reader", None)
+        until(lambda: call(reader, "/catalog").decode() == id_a, "read-only discovery of writer-only instance")
         b, _, id_b = start_instance("b", consul)
         until(lambda: passing(read) == {id_a, id_b}, "both instances passing")
         until(lambda: set(call(b, "/catalog").decode().split(",")) == {id_a, id_b}, "Neton catalog sees both")

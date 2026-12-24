@@ -135,6 +135,7 @@ class ExternalConfig internal constructor(
             event("observed", id, release)
             val files = source.readRelease(release).toMap()
             require(files.isNotEmpty() && files.keys.all { FILE.matches(it) })
+            require(files.keys.containsAll(hotFiles)) { "Hot files must belong to the managed release" }
             if (::startupFiles.isInitialized) require(files.keys == startupFiles.keys)
             if (!::localFiles.isInitialized || !::startupFiles.isInitialized) {
                 localFiles = captureLocal(files.keys)

@@ -15,20 +15,28 @@ import neton.routing.routing
 internal fun registryFixture(args: Array<String>) {
     val port = getEnv("FIXTURE_PORT")!!.toInt()
     val client = HttpClient.create {}
-    val registration = ConsulServiceRegistration(
-        getEnv("FIXTURE_CONSUL")!!, "orders", getEnv("FIXTURE_INSTANCE")!!,
+    val registration = getEnv("FIXTURE_INSTANCE")?.let { instance -> ConsulServiceRegistration(
+        getEnv("FIXTURE_CONSUL")!!, "orders", instance,
         IpAddress.parse("127.0.0.1")!!, port, client, getEnv("FIXTURE_TOKEN"), ttlSeconds = 6,
-    )
+    ) }
     val entered = CompletableDeferred<Unit>()
     val release = CompletableDeferred<Unit>()
-    val catalog = ConsulServiceCatalog(getEnv("FIXTURE_CATALOG")!!, "orders", client, getEnv("FIXTURE_READ_TOKEN"))
+    val catalog = getEnv("FIXTURE_CATALOG")?.let {
+        ConsulServiceCatalog(it, "orders", client, getEnv("FIXTURE_READ_TOKEN"))
+    }
     try {
         Neton.run(args) {
             http { this.port = port }
-            onStart { get<neton.core.component.NetonContext>().lifecycle.register("consul", registration) }
+            if (registration != null) onStart {
+                get<neton.core.component.NetonContext>().lifecycle.register("consul", registration)
+            }
             routing {
-                get("/state") { ctx -> ctx.response.text("${registration.instanceId}|${registration.status.value}") }
-                get("/catalog") { ctx -> ctx.response.text(catalog.passingInstances().map { it.instanceId }.sorted().joinToString(",")) }
+                get("/state") { ctx ->
+                    ctx.response.text(registration?.let { "${it.instanceId}|${it.status.value}" } ?: "reader|DISABLED")
+                }
+                if (catalog != null) get("/catalog") { ctx ->
+                    ctx.response.text(catalog.passingInstances().map { it.instanceId }.sorted().joinToString(","))
+                }
                 get("/hold") { ctx ->
                     entered.complete(Unit)
                     withTimeout(15_000) { release.await() }
