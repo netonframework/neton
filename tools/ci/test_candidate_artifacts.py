@@ -10,6 +10,12 @@ from candidate_artifacts import GROUP, MODULES, coordinates, verify_repository
 
 
 class CandidateRepositoryTest(unittest.TestCase):
+    def test_retcd_only_requires_published_native_targets(self):
+        self.assertEqual({name for name, owner in coordinates().items() if owner == "neton-retcd"},
+                         {"neton-retcd", "neton-retcd-macosarm64", "neton-retcd-linuxx64",
+                          "neton-retcd-linuxarm64"})
+        self.assertIn("neton-core-mingwx64", coordinates())
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -67,8 +73,8 @@ class CandidateRepositoryTest(unittest.TestCase):
 
     def test_complete_inventory(self):
         report = self.verify()
-        self.assertEqual(report["coordinates"], 87)  # 17 Native modules × 5, KSP and BOM.
-        self.assertEqual(report["signedPayloads"], 86 * 4 + 2)  # Four files per module, two for the BOM.
+        self.assertEqual(report["coordinates"], 91)  # 17 × 5, retcd × 4, KSP and BOM.
+        self.assertEqual(report["signedPayloads"], 90 * 4 + 2)  # Four files per module, two for the BOM.
 
     def test_missing_native_coordinate_fails(self):
         shutil.rmtree(self.group / "neton-core-mingwx64")

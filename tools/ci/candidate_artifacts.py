@@ -8,7 +8,7 @@ import subprocess
 import xml.etree.ElementTree as ET
 import zipfile
 
-from verify_abi_policy import MODULES, NATIVE_TARGETS
+from verify_abi_policy import MODULES, native_targets
 
 GROUP = "com.netonstream"
 NS = {"m": "http://maven.apache.org/POM/4.0.0"}
@@ -22,7 +22,7 @@ def require(condition, message):
 def coordinates():
     result = {name: name for name in MODULES | {"neton-bom"}}
     for name in MODULES - {"neton-ksp"}:
-        for target in NATIVE_TARGETS:
+        for target in native_targets(name):
             result[f"{name}-{target.lower()}"] = name
     return result
 
