@@ -177,6 +177,8 @@ jobs:
         run: git diff --exit-code -- '**/api/**'
       - name: Stable consumer syntax and opt-in rejection contracts
         run: python3 tools/ci/source_compat_gate.py --target macosArm64
+      - name: HTTP streaming, disconnect cancellation and resource release
+        run: python3 tools/ci/http_tck.py --target macosArm64
       - uses: actions/upload-artifact@v7.0.2
         if: always()
         with:

@@ -61,11 +61,15 @@ internal fun renderOpenApiDocument(
         "NETON_OPENAPI_COVERAGE: every mounted route must be exported or explicitly excluded exactly once"
     }
     val origins = mutableMapOf<String, String>()
-    for (operation in operations) {
+    fun originOf(operation: OpenApiOperation): String {
         val endpoint = operation.endpoint
         val route = byEndpoint.getValue(endpoint).route
         val handler = listOfNotNull(route.controllerClass, route.methodName).joinToString(".")
-        val origin = "${endpoint.method} ${endpoint.pattern} $handler".trimEnd()
+        return "${endpoint.method} ${endpoint.pattern} $handler".trimEnd() +
+            (route.routeGroup?.let { " [group=$it]" } ?: "")
+    }
+    for (operation in operations) {
+        val origin = originOf(operation)
         val first = origins.put(operation.operationId, origin)
         require(operation.operationId.isNotBlank() && first == null) {
             "NETON_OPENAPI_OPERATION_ID: '${operation.operationId}' at " + listOfNotNull(first, origin).joinToString(" and ")
@@ -88,10 +92,12 @@ internal fun renderOpenApiDocument(
     val document = buildJsonObject {
         put("openapi", "3.2.1")
         put("info", buildJsonObject { put("title", title); put("version", version) })
-        val tags = operations.mapNotNull { it.docs }.filter { it.tags.isNotEmpty() && it.tagDescription.isNotBlank() }
-            .groupBy { it.tags.first() }
+        val tags = operations.filter { op ->
+            op.docs?.let { it.tags.isNotEmpty() && it.tagDescription.isNotBlank() } == true
+        }.groupBy { it.docs!!.tags.first() }
         if (tags.isNotEmpty()) put("tags", JsonArray(tags.ordered().map { (name, items) ->
-            val text = items.map { it.tagDescription }.distinct().singleOrNull() ?: error("NETON_DOC_TAG_CONFLICT: $name")
+            val text = items.map { it.docs!!.tagDescription }.distinct().singleOrNull()
+                ?: error("NETON_DOC_TAG_CONFLICT: $name at " + items.map(::originOf).sorted().joinToString(" and "))
             buildJsonObject { put("name", name); put("description", text) }
         }))
         put("paths", JsonObject(paths))

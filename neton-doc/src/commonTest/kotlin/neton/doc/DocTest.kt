@@ -159,20 +159,51 @@ class DocTest {
             override fun initialize(ctx: NetonContext) = error("must not start")
             override fun registerContractRoutes(engine: RequestEngine) {
                 engine.group("shop") {
-                    getJson("/orders", codec) { error("must not execute") }
+                    group("billing") {
+                        val labels = mutableListOf(" Payment ", "", "Receipt", "Payment")
+                        getJson("/orders", codec, tags = labels) { error("must not execute") }
+                        labels.clear()
+                    }
                 }
             }
         }
-        val controller = module("/shop/orders", group = "shop",
+        val controller = module("/shop/billing/orders", group = "shop",
+            docs = empty.copy(tags = listOf("Payment", "Receipt")),
             wire = ControllerWire(emptyList(), null, null, null, codec.descriptor, null))
         val actual = export(dsl).document
         assertEquals(export(controller).document, actual)
-        assertContains(actual.toString(), "/v1/shop/orders")
+        assertContains(actual.toString(), "/v1/shop/billing/orders")
         val invalid = MapSerializer(Int.serializer(), String.serializer())
         val failure = assertFails {
             export(module(wire = ControllerWire(emptyList(), null, null, null, invalid.descriptor, null)))
         }
         assertContains(failure.message.orEmpty(), "NETON_OPENAPI_CODEC")
+    }
+
+    @Test fun mountedImplicitIdAndExplicitIdReportBothRoutes() {
+        val mounted = module("/orders", group = "shop")
+        val id = export(mounted).document.getValue("paths").jsonObject.getValue("/v1/orders")
+            .jsonObject.getValue("get").jsonObject.getValue("operationId").jsonPrimitive.content
+        val explicit = module("/lookup", empty.copy(id = id))
+        for (modules in listOf(listOf(mounted, explicit), listOf(explicit, mounted))) {
+            val error = assertFails { export(*modules.toTypedArray()) }.message.orEmpty()
+            for (part in listOf("NETON_OPENAPI_OPERATION_ID", id, "GET /lookup", "GET /v1/orders", "group=shop"))
+                assertContains(error, part)
+        }
+    }
+
+    @Test fun tagDescriptionConflictsReportMountedOrigins() {
+        val docs = empty.copy(tags = listOf("Payment", "Receipt"), tagDescription = "Payment operations")
+        val first = module("/orders", docs, group = "shop")
+        val second = module("/receipts", docs)
+        val result = export(first, second).document
+        assertEquals(1, result.getValue("tags").jsonArray.size)
+        assertEquals(result, export(second, first).document)
+        val conflict = module("/receipts", docs.copy(tagDescription = "Other"))
+        val error = assertFails { export(first, conflict) }.message.orEmpty()
+        assertContains(error, "NETON_DOC_TAG_CONFLICT: Payment")
+        assertContains(error, "GET /v1/orders")
+        assertContains(error, "GET /receipts")
     }
 
     @Test fun typedGetSharesControllerSchemaAndDynamicRoutesReportGaps() {

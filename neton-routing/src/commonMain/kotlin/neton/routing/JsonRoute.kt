@@ -4,6 +4,8 @@ import kotlinx.serialization.KSerializer
 import kotlinx.serialization.json.Json
 import neton.core.http.ControllerWire
 import neton.core.http.ControllerWireMetadata
+import neton.core.http.ControllerWireV2
+import neton.core.http.ControllerDocumentation
 import neton.core.http.ControllerWireParameter
 import neton.core.http.HandlerArgs
 import neton.core.http.HttpContext
@@ -23,11 +25,24 @@ fun <T : Any> RequestEngine.getJson(path: String, serializer: KSerializer<T>, ha
     registerRoute(staticJsonRoute(path, serializer, handler))
 }
 
-internal fun <T : Any> staticJsonRoute(path: String, serializer: KSerializer<T>, handler: suspend () -> T): RouteDefinition {
+/** Documentation tags never select a security group or change the mounted path. */
+fun <T : Any> RequestEngine.getJson(
+    path: String, serializer: KSerializer<T>, tags: List<String>, handler: suspend () -> T,
+) {
+    registerRoute(staticJsonRoute(path, serializer, handler, tags))
+}
+
+internal fun <T : Any> staticJsonRoute(
+    path: String, serializer: KSerializer<T>, handler: suspend () -> T, tags: List<String> = emptyList(),
+): RouteDefinition {
     require(path.startsWith('/') && path.none { it in "{}*?#" }) {
         "NETON_OPENAPI_BINDING: getJson requires a static path"
     }
-    return RouteDefinition(path, HttpMethod.GET, object : RouteHandler, ControllerWireMetadata {
+    val labels = tags.map { it.trim() }.filter(String::isNotBlank).distinct()
+    return RouteDefinition(path, HttpMethod.GET, object : RouteHandler, ControllerWireV2 {
+        override fun documentation() = ControllerDocumentation(
+            "", "", "", labels, "", null, false, emptyList(), emptyMap(), emptyList()
+        )
         override fun wireMetadata() = ControllerWire(emptyList(), null, null, null, serializer.descriptor, null)
 
         override suspend fun invoke(context: HttpContext, args: HandlerArgs): JsonContent =

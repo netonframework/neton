@@ -37,8 +37,12 @@ run("node", "--input-type=module", "-e", """
     error => error instanceof client.ApiError && error.status === 400);
   const response = await client[operations[0]]({body: {count: 1}});
   assert.deepEqual(response.data, {receipt_id: 'new', count: 1});
-  await assert.rejects(() => client[operations[0]]({body: {count: 0}}),
-    error => error instanceof client.ApiError && error.status === 400);
+  for (const body of [{}, {count: null}, {count: 0}, {count: 2147483648}]) {
+    await assert.rejects(() => client[operations[0]]({body}),
+      error => error instanceof client.ApiError && error.status === 400);
+  }
+  const maximum = await client[operations[0]]({body: {count: 2147483647}});
+  assert.deepEqual(maximum.data, {receipt_id: 'new', count: 2147483647});
   // A lost response leaves the outcome unknown. A default client must not
   // silently retry the write or replace a caller's durable submission key.
   const realFetch = globalThis.fetch;

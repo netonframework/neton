@@ -142,6 +142,21 @@ class ModuleArchitectureDiagnosticsTest {
         """@ModuleRouteInventory([ModuleRouteDeclaration("GET", "$pattern", "$group", ["invoice:read"],
             false, true, false, [$capabilities], "InvoiceController.read", "$operation")])"""
 
+    @Test fun mixedInventoryDistinguishesOldSignaturesFromLocations() {
+        val compiled = modules(
+            entry("billing", route = route("/invoices", operation = "same")
+                .replace("InvoiceController.read", "InvoiceController.read (Invoice.kt:42)")),
+            entry("catalog", route = route("/items", operation = "same")
+                .replace("InvoiceController.read", "InvoiceController.read()")),
+        )
+        val result = assemble("billing,catalog", compiled).compile()
+        assertEquals(KotlinCompilation.ExitCode.COMPILATION_ERROR, result.exitCode)
+        assertContains(result.messages, "NETON_DOC_DUPLICATE_ID: same")
+        assertContains(result.messages, "Invoice.kt:42")
+        assertFalse("GET /invoices [source unavailable:" in result.messages)
+        assertContains(result.messages, "GET /items [source unavailable:")
+    }
+
     @Test fun explicitOperationIdsAreUniqueAcrossSelectedBinaries() {
         val compiled = modules(
             entry("billing", route = route("/invoices", operation = "readInvoice")),

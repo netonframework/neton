@@ -120,7 +120,7 @@ class ControllerProcessorDiagnosticsTest {
 
     private class Compiled(val result: JvmCompilationResult, val generatedSource: String)
 
-    private fun compile(body: String, late: Boolean = false): Compiled {
+    private fun compile(body: String, late: Boolean = false, classDocs: String = ""): Compiled {
         val fixture = SourceFile.kotlin(
             "Fixture.kt",
             """
@@ -140,6 +140,7 @@ class ControllerProcessorDiagnosticsTest {
             data class Reply(val v: String)
 
             ${if (late) "@neton.core.annotations.Module(\"fixture\") object Anchor" else ""}
+            $classDocs
             @Controller("/fixture")
             class FixtureController {
             $body
@@ -153,7 +154,12 @@ class ControllerProcessorDiagnosticsTest {
                     interface KSerializer
                     annotation class Serializable(val with: kotlin.reflect.KClass<*> = KSerializer::class)
                 """.trimIndent()),
-                SourceFile.kotlin("Docs.kt", "package neton.doc.annotations; annotation class ApiOperation(val id: String); @Repeatable annotation class ApiResponse(val status: Int, val description: String)"),
+                SourceFile.kotlin("Docs.kt", """
+                    package neton.doc.annotations
+                    annotation class ApiTag(val value: String, val description: String)
+                    annotation class ApiOperation(val id: String, val tags: Array<String> = [])
+                    @Repeatable annotation class ApiResponse(val status: Int, val description: String)
+                """.trimIndent()),
                 SourceFile.kotlin("ForeignAnnotations.kt", """
                     package foreign
                     annotation class Get(val value: String)
@@ -213,6 +219,16 @@ class ControllerProcessorDiagnosticsTest {
         assertContains(compiled.generatedSource, "FixtureRouteInitializer.initialize(ctx)")
         assertContains(compiled.generatedSource, "registerContractRoutes")
         assertContains(compiled.generatedSource, "LaterDto.serializer()")
+    }
+
+    @Test fun methodTagsNeverInheritAnUnnamedClassDescription() {
+        val compiled = compile("""
+            @Get("/x")
+            @neton.doc.annotations.ApiOperation("read", tags = [" Receipt ", "Receipt", " ", "Audit"])
+            fun read() = "ok"
+        """, late = true, classDocs = """@neton.doc.annotations.ApiTag(" ", "orphan description")""")
+        assertContains(compiled.generatedSource, """listOf("Receipt", "Audit")""")
+        assertFalse("orphan description" in compiled.generatedSource)
     }
 
     @Test fun unverifiedPropertyCodecDoesNotInheritTheLongSchema() {

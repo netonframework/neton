@@ -7,19 +7,29 @@ import subprocess
 import xml.etree.ElementTree as ET
 
 CASES = {
-    "neton.http.engine.default.NetonStreamConformanceTest": "streamingReleasesChunksAsProduced",
-    "neton.http.conformance.BufferedEngineIsRejectedTest": "bufferingEngineFailsTheStreamingCheck",
+    "neton.http.conformance.CancellationConformanceTest": ("rejectsLostCancellationAndLeakedResources",),
+    "neton.http.engine.default.NetonStreamConformanceTest": ("streamingReleasesChunksAsProduced",),
+    "neton.http.conformance.BufferedEngineIsRejectedTest": ("bufferingEngineFailsTheStreamingCheck",),
+    "neton.http.engine.default.LifecycleSafetyTest": (
+        "cancelledStartupStopsTheWorkerAndReleasesPort",
+        "cancelledStopStillCompletesCleanup",
+        "repeatedDisconnectReturnsEveryAdmission",
+        "disconnectBeforeHeadersCancelsHandlerWithoutRequestTimeout",
+        "h2DisconnectBeforeHeadersCancelsHandler",
+        "growthIsRejectedBeforeAllocationAndReleasesTheReservation",
+        "admissionRejectsBeforeReadingAndCancellationReturnsReservation",
+    ),
 }
 
 
 def verified(data, target, suite):
     tree = ET.fromstring(data)
-    expected = f"{CASES[suite]}[{target}]"
+    expected = [f"{method}[{target}]" for method in CASES[suite]]
     tests = tree.findall("testcase")
     return (tree.get("name") == f"{target}Test.{suite}"
             and len(tests) == int(tree.get("tests", -1))
             and all(tree.get(key) == "0" for key in ("errors", "failures", "skipped"))
-            and sum(case.get("name") == expected for case in tests) == 1
+            and all(sum(case.get("name") == name for case in tests) == 1 for name in expected)
             and not any(node.tag in ("skipped", "failure", "error") for node in tree.iter()))
 
 
@@ -31,7 +41,7 @@ def main():
     output = root / "build/source-compat" / target
     output.mkdir(parents=True, exist_ok=True)
     report = output / "http.json"
-    result = dict(caseId="B1-05", target=target, status="BLOCKED", evidence={})
+    result = dict(caseId="B1-05", target=target, status="BLOCKED", evidence={}, required=CASES)
     report.write_text(json.dumps(result))
     task = f":neton-http:{target}Test"
     filters = [arg for suite in CASES for arg in ("--tests", "*" + suite + "*")]

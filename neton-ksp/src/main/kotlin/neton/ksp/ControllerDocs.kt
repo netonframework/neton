@@ -90,7 +90,7 @@ internal class ControllerDocs(private val function: KSFunctionDeclaration, priva
         val summary = op.text("summary").ifBlank { paragraphs.first() }
         val description = op.text("description").ifBlank { paragraphs.getOrNull(1).orEmpty() }
         val tags = (listOf(tag.text()) + (op.docArg("tags") as? List<*>)?.filterIsInstance<String>().orEmpty())
-            .filter(String::isNotBlank).distinct().joinToString(transform = ::kotlinString)
+            .map { it.trim() }.filter(String::isNotBlank).distinct().joinToString(transform = ::kotlinString)
         val declared = mutableMapOf<Int, String>()
         val responses = function.api("ApiResponse").joinToString { annotation ->
             val status = annotation.docArg("status") as Int
@@ -120,7 +120,7 @@ internal class ControllerDocs(private val function: KSFunctionDeclaration, priva
         val deprecated = function.named("kotlin.Deprecated").any() || owner.named("kotlin.Deprecated").any()
         return """override fun documentation() = $prefix.ControllerDocumentation(
             ${kotlinString(function.explicitOperationId())}, ${kotlinString(summary)}, ${kotlinString(description)},
-            listOf($tags), ${kotlinString(tag.text("description"))}, $reason, $deprecated,
+            listOf($tags), ${kotlinString(if (tag.text().isBlank()) "" else tag.text("description"))}, $reason, $deprecated,
             listOf(${parameters.joinToString()}), mapOf($entries), listOf($responses))"""
     }
 }

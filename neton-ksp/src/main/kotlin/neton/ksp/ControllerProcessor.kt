@@ -1012,6 +1012,14 @@ ${
         return constructor.parameters.all { parameter ->
             parameter.isVal && parameter.annotations.all { it.qualifiedName() in allowed }
         } && properties.all { property ->
+            // A transient backing value has no wire descriptor. Never expose or traverse its type.
+            // A validator on this value, however, cannot be represented by a JSON field.
+            if (property.annotations.any { it.qualifiedName() == "kotlinx.serialization.Transient" }) {
+                val parameter = constructor.parameters.first { it.name?.asString() == property.simpleName.asString() }
+                return@all parameter.hasDefault && (parameter.annotations + property.annotations).none {
+                    it.qualifiedName() in neton.ksp.validation.VALIDATION_ANNOTATIONS
+                }
+            }
             val member = if (declaration.typeParameters.isEmpty()) property.type.resolve()
                 else property.asMemberOf(type.makeNotNullable())
             property.annotations.all { annotation ->

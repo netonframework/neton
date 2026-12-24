@@ -117,6 +117,8 @@ class GeneratedOpenApiWireTest {
         val post = document.field("paths").field("/billing").field("post")
         val request = post.field("requestBody").field("content").field("application/json").field("schema")
         assertEquals(JsonPrimitive(1), request.field("properties").field("count")["minimum"])
+        assertEquals(JsonPrimitive(Int.MAX_VALUE), request.field("properties").field("count")["maximum"])
+        assertEquals(Json.parseToJsonElement("""["count"]"""), request["required"])
         val response = post.field("responses").field("200").field("content").field("application/json").field("schema")
         assertEquals(JsonPrimitive("string"), response.field("properties").field("data")
             .field("properties").field("receipt_id")["type"])
@@ -125,6 +127,7 @@ class GeneratedOpenApiWireTest {
             .field("responses").field("200").field("content").field("application/json").field("schema")
             .field("properties").field("data").field("properties")
         assertEquals(JsonPrimitive("string"), page.field("next_id")["type"])
+        kotlin.test.assertFalse("localTrace" in page)
         assertEquals(JsonPrimitive("array"), page.field("rows")["type"])
         val value = page.field("byId").field("additionalProperties")
         assertEquals(Json.parseToJsonElement("""["object","null"]"""), value["type"])
@@ -144,6 +147,7 @@ class GeneratedOpenApiWireTest {
                         val data = Json.parseToJsonElement(received.text).jsonObject.field("data")
                         assertEquals(Json.parseToJsonElement("""{"hit":{"receipt_id":"9007199254740993","count":0},"miss":null}"""), data["byId"])
                         assertEquals(JsonPrimitive("9007199254740993"), data["next_id"])
+                        kotlin.test.assertFalse("localTrace" in data)
                         assertEquals(Json.parseToJsonElement("[[null],[]]"), data["groups"])
                         assertEquals(Json.parseToJsonElement("""[{"receipt_id":"9007199254740993","count":0},null]"""), data["rows"])
                     }
@@ -158,13 +162,16 @@ class GeneratedOpenApiWireTest {
             }
             val client = RawClient(server.port)
             try {
-                for ((count, expectedStatus) in listOf(0 to 400, 1 to 200)) {
-                    val body = """{"count":$count}"""
+                for ((body, count) in listOf(
+                    "{}" to null, """{"count":null}""" to null, """{"count":0}""" to null,
+                    """{"count":2147483648}""" to null, """{"count":1}""" to 1,
+                    """{"count":2147483647}""" to Int.MAX_VALUE,
+                )) {
                     client.send("POST /billing HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n" +
                         "Content-Length: ${body.length}\r\n\r\n$body")
                     val received = client.readResponse()
-                    assertEquals(expectedStatus, received.status)
-                    if (expectedStatus == 200) {
+                    assertEquals(if (count == null) 400 else 200, received.status, body)
+                    if (count != null) {
                         val data = Json.parseToJsonElement(received.text).jsonObject.field("data")
                         assertEquals(JsonPrimitive("new"), data["receipt_id"])
                         assertEquals(JsonPrimitive(count), data["count"])

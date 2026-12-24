@@ -161,10 +161,17 @@ kotlin {
         tasks.register("writePosixenvDef$targetCapital") {
             dependsOn("archivePosixEnv$targetCapital")
             outputs.file(defFile)
-            doLast {
-                check(canBuildTarget(targetCapital)) {
-                    "$targetCapital must be built on its native host because the C bridge requires platform system headers"
+            if (targetCapital == "MingwX64") {
+                doFirst { check(canBuildTarget(targetCapital)) { "Missing MinGW sysroot for $targetCapital" } }
+            } else {
+                val supported = canBuildTarget(targetCapital)
+                doFirst {
+                    check(supported) {
+                        "$targetCapital must be built on its native host because the C bridge requires platform system headers"
+                    }
                 }
+            }
+            doLast {
                 defFile.parentFile.mkdirs()
                 defFile.writeText("""
                     language = C
@@ -265,10 +272,19 @@ for (target in nativeTargets) {
     val targetLower = target.name.replaceFirstChar { it.lowercase() }
     val outDir = "build/nativeInterop/$targetLower"
 
+    // Host tools require no late distribution lookup. Keep script references out of cached task actions.
+    val hostTools = (isMacOs && target.name == "MacosArm64") ||
+        (isLinux && target.name.startsWith("Linux") && targetTools(target.name) == null)
     tasks.register<Exec>("compilePosixEnv${target.name}") {
         val out = file(outDir)
         inputs.files("src/nativeInterop/c/env.c", "src/nativeInterop/c/env.h")
         outputs.file("$outDir/env.o")
+        if (hostTools) {
+            commandLine(resolveCommand("clang") ?: "clang", "-target", target.clangTarget,
+                "-c", "src/nativeInterop/c/env.c", "-I", "src/nativeInterop/c", "-o", "$outDir/env.o")
+            doFirst { out.mkdirs() }
+            return@register
+        }
         onlyIf { canBuildTarget(target.name) }
         if (target.name == "MingwX64" || (isMacOs && target.name.startsWith("Linux"))) {
             dependsOn("downloadKotlinNativeDistribution")
@@ -296,6 +312,10 @@ for (target in nativeTargets) {
         inputs.property("archiveFormat", "deterministic-v1")
         outputs.file("$outDir/libenv.a")
         environment("ZERO_AR_DATE", "1")
+        if (hostTools) {
+            commandLine(resolveCommand("ar") ?: "ar", "rcs", "$outDir/libenv.a", "$outDir/env.o")
+            return@register
+        }
         onlyIf { canBuildTarget(target.name) }
         doFirst {
             val tools = targetTools(target.name)

@@ -25,6 +25,7 @@ data class ReceiptPage<T>(
     val groups: List<List<T>>,
     @SerialName("next_id") @Serializable(with = kotlinx.serialization.builtins.LongAsStringSerializer::class)
     val nextId: Long,
+    @kotlinx.serialization.Transient val localTrace: Any = Any(),
 )
 
 @Controller("/billing")

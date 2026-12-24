@@ -88,6 +88,13 @@ class RouteGroupScope(
         engine.registerRoute(staticJsonRoute(joinPath(path), serializer, handler).copy(routeGroup = routeGroup))
     }
 
+    /** Tags describe the operation independently of the outer security group. */
+    fun <T : Any> getJson(
+        path: String, serializer: kotlinx.serialization.KSerializer<T>, tags: List<String>, handler: suspend () -> T,
+    ) {
+        engine.registerRoute(staticJsonRoute(joinPath(path), serializer, handler, tags).copy(routeGroup = routeGroup))
+    }
+
     private fun joinPath(path: String): String {
         val p = if (path.startsWith("/")) path else "/$path"
         val pre = prefix.trimEnd('/')

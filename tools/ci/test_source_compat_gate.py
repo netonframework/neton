@@ -33,3 +33,16 @@ class HttpTckTest(unittest.TestCase):
         for wrong in (xml.replace("linuxX64", "macosArm64"), xml.replace("buffering", "other"),
                       xml.replace("/>", "><skipped/></testcase>"), xml.replace('tests="1"', 'tests="2"')):
             self.assertFalse(verified(wrong, "linuxX64", suite))
+
+    def test_lifecycle_requires_each_case_once(self):
+        from http_tck import CASES, verified
+        suite = "neton.http.engine.default.LifecycleSafetyTest"
+        names = CASES[suite]
+        def valid(methods):
+            xml = (f'<testsuite name="linuxX64Test.{suite}" tests="{len(methods)}" errors="0" skipped="0" failures="0">'
+                   + ''.join(f'<testcase name="{m}[linuxX64]"/>' for m in methods) + '</testsuite>')
+            return verified(xml, "linuxX64", suite)
+        self.assertTrue(valid(names))
+        for name in names:
+            self.assertFalse(valid(tuple(m for m in names if m != name)))
+            self.assertFalse(valid((*names, name)))

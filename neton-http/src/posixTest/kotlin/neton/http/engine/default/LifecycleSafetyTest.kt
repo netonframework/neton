@@ -96,6 +96,33 @@ class LifecycleSafetyTest {
     }
 
     @Test
+    fun repeatedDisconnectReturnsEveryAdmission() = runBlocking {
+        val entered = List(12) { CompletableDeferred<Unit>() }
+        val ended = List(entered.size) { CompletableDeferred<Unit>() }
+        val server = startServer(entered.indices.map { i ->
+            get("/wait/$i") {
+                entered[i].complete(Unit)
+                try { awaitCancellation() } finally { ended[i].complete(Unit) }
+            }
+        }) { HttpServerConfig(port = it, timeout = 0) }
+        try {
+            withTimeout(15_000) {
+                for (i in entered.indices) {
+                    val client = RawClient(server.port)
+                    try {
+                        client.send(getRequest("/wait/$i"))
+                        entered[i].await()
+                        assertEquals(1, server.adapter.inFlightRequests)
+                    } finally { client.close() }
+                    neton.http.conformance.assertReleasedAfterDisconnect(
+                        { ended[i].isCompleted }, { server.adapter.inFlightRequests }, { server.adapter.reservedRequestBytes }
+                    )
+                }
+            }
+        } finally { server.stop() }
+    }
+
+    @Test
     fun disconnectBeforeHeadersCancelsHandlerWithoutRequestTimeout() = runBlocking {
         val entered = CompletableDeferred<Unit>()
         val ended = CompletableDeferred<Unit>()
