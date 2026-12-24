@@ -1,9 +1,18 @@
 // Used only for a fresh KSP acceptance after a confirmed Central throttle.
 // Preserve repository filters and coordinates. Do not redirect other hosts.
-gradle.beforeProject { project ->
-    project.repositories.withType(org.gradle.api.artifacts.repositories.MavenArtifactRepository).configureEach { repo ->
+def useAlternateCentral = { repositories ->
+    repositories.withType(org.gradle.api.artifacts.repositories.MavenArtifactRepository).configureEach { repo ->
         if (repo.url?.toString() in ['https://repo.maven.apache.org/maven2/', 'https://repo.maven.apache.org/maven2']) {
             repo.setUrl('https://repo1.maven.org/maven2/')
         }
     }
+}
+
+gradle.beforeSettings { settings ->
+    useAlternateCentral(settings.pluginManagement.repositories)
+    useAlternateCentral(settings.dependencyResolutionManagement.repositories)
+}
+gradle.beforeProject { project ->
+    useAlternateCentral(project.buildscript.repositories)
+    useAlternateCentral(project.repositories)
 }

@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import random
 import re
 import shutil
 import subprocess
@@ -159,7 +160,7 @@ def isolated_builds(root, out, args):
                 fresh = Path(tmp) / "candidate"
                 subprocess.run(["git", "clone", "--quiet", "--no-local", "--depth=1", "--no-checkout", str(root), str(fresh)], check=True)
                 subprocess.run(["git", "checkout", "--quiet", "--detach", revision], cwd=fresh, check=True)
-                return run_stages(fresh, out, args, alternate_central=attempt == 4)
+                return run_stages(fresh, out, args, alternate_central=attempt % 2 == 0)
         except CleanThrottle:
             if attempt == 4:
                 raise
@@ -168,7 +169,8 @@ def isolated_builds(root, out, args):
             for name in ("sources", "billing-sources", "evidence.json", "clean.log", "clean-central-1.log"):
                 (out / name).rename(archive / name)
             print(f"::warning::Clean build {attempt} hit Maven Central 429. Restarting in a fresh checkout.", flush=True)
-            time.sleep(30 * attempt)
+            # Stagger simultaneous Linux jobs sharing the runner's egress IP.
+            time.sleep(30 * 2 ** (attempt - 1) + random.uniform(0, 15))
 
 
 def run_stages(root, out, args, *, alternate_central=False):

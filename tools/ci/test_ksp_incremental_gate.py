@@ -153,10 +153,13 @@ class DependencyThrottleTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, GITHUB_SHA=sha), \
              patch("ksp_incremental_gate.run_stages", side_effect=attempt) as run, \
-             patch("ksp_incremental_gate.time.sleep"), patch("builtins.print"):
+             patch("ksp_incremental_gate.time.sleep") as pause, patch("builtins.print"):
             isolated_builds(root, Path(tmp), None)
             self.assertEqual(run.call_count, 4)
-            self.assertEqual(hosts, [False, False, False, True])
+            self.assertEqual(hosts, [False, True, False, True])
+            self.assertEqual(len(pause.call_args_list), 3)
+            for call, base in zip(pause.call_args_list, [30, 60, 120]):
+                self.assertTrue(base <= call.args[0] <= base + 15)
 
     def test_incremental_stages_do_not_invoke_retry(self):
         command = ["gradle"]
