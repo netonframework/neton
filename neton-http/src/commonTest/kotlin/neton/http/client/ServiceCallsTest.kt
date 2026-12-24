@@ -188,6 +188,28 @@ class ServiceCallsTest {
         assertFailsWith<HttpClientException> { directory.resolverFor("service.test").resolve("other.test") }
     }
 
+    @Test fun denialRevokesStaleEligibilityUntilSuccessfulRefresh() = runTest {
+        val clock = TestTimeSource()
+        var reads = 0
+        val directory = ServiceAddressDirectory({
+            when (++reads) {
+                2 -> throw ServiceDiscoveryDenied()
+                3 -> error("offline")
+                else -> listOf(IpAddress.parse("192.0.2.1")!!)
+            }
+        }, 1.seconds, 60.seconds, 1.seconds, 5.seconds, clock)
+        directory.snapshot()
+        clock += 1.seconds
+        assertFailsWith<ServiceDiscoveryDenied> { directory.snapshot() }
+        assertTrue(directory.status().denied)
+        assertEquals(0, directory.status().usableCount)
+        assertFailsWith<ServiceDiscoveryDenied> { directory.snapshot() }
+        clock += 1.seconds
+        assertFailsWith<ServiceDiscoveryDenied> { directory.snapshot() }
+        clock += 1.seconds
+        assertFalse(directory.snapshot().stale)
+    }
+
     @Test fun failureBackoffDoesNotExtendTheLastGoodSnapshot() = runTest {
         val clock = TestTimeSource()
         var reads = 0

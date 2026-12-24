@@ -14,6 +14,9 @@ import neton.http.client.HttpClientStreamChunk
 import neton.http.client.HttpClientTimeouts
 import neton.http.client.IpAddress
 import neton.http.client.ServiceAddressSource
+import neton.http.client.ServiceDiscoveryDenied
+import neton.http.client.HttpClientException
+import neton.http.client.HttpClientError
 
 data class ConsulPassingInstance(val node: String, val instanceId: String, val address: IpAddress, val port: Int)
 
@@ -39,8 +42,10 @@ class ConsulServiceCatalog(
             )).collect { chunk ->
                 when (chunk) {
                     is HttpClientStreamChunk.Start -> {
+                        if (chunk.statusCode == 401 || chunk.statusCode == 403 ||
+                            chunk.headers["X-Consul-Results-Filtered-By-ACLs"].equals("true", ignoreCase = true))
+                            throw ServiceDiscoveryDenied()
                         check(chunk.statusCode == 200)
-                        check(!chunk.headers["X-Consul-Results-Filtered-By-ACLs"].equals("true", ignoreCase = true))
                     }
                     is HttpClientStreamChunk.Bytes -> {
                         require(chunk.bytes.size <= MAX_BYTES - size)
@@ -78,7 +83,11 @@ class ConsulServiceCatalog(
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (_: Exception) {
+        } catch (failure: Exception) {
+            val error = (failure as? HttpClientException)?.error
+            if (failure is ServiceDiscoveryDenied || error is HttpClientError.TargetRejected ||
+                (error is HttpClientError.Http && error.statusCode in listOf(401, 403)) ||
+                (error is HttpClientError.Network && origin.startsWith("https://"))) throw ServiceDiscoveryDenied()
             // Neither the token nor an authority-supplied response is part of the diagnostic.
             throw IllegalStateException("Consul passing instances could not be read")
         }

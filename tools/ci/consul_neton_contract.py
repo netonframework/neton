@@ -18,6 +18,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener
 
 from consul_contract import local_ports
+from discovery_tck import require_members
 
 
 def call(origin, path, method="GET", token=None, body=None, timeout=2):
@@ -168,6 +169,8 @@ def main():
         until(lambda: call(a, "/state").endswith(b"|UNAVAILABLE"), "lost renewal link reported")
         until(lambda: passing(read) == {id_b}, "A expires; B keeps renewing")
         until(lambda: call(b, "/catalog").decode() == id_b, "Neton catalog excludes the expired instance")
+        until(lambda: call(reader, "/catalog").decode() == id_b, "independent reader sees expiry")
+        require_members(call(reader, "/catalog").decode().split(","), [id_b])
         if not call(b, "/state").endswith(b"|PASSING"):
             raise AssertionError("B stopped renewing")
         offline.clear()

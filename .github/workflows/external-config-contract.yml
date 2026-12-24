@@ -11,6 +11,7 @@ on:
       - 'tools/ci/consul_contract.py'
       - 'tools/ci/consul_neton_contract.py'
       - 'tools/ci/external_config_contract.py'
+      - 'tools/ci/*discovery_tck.py'
       - 'tools/ci/require-published-dependencies.init.gradle'
       - 'tools/ci/retry-gradle-central.sh'
       - 'gradle/**'
@@ -26,6 +27,7 @@ on:
       - 'tools/ci/consul_contract.py'
       - 'tools/ci/consul_neton_contract.py'
       - 'tools/ci/external_config_contract.py'
+      - 'tools/ci/*discovery_tck.py'
       - 'tools/ci/require-published-dependencies.init.gradle'
       - 'tools/ci/retry-gradle-central.sh'
       - 'gradle/**'
@@ -63,16 +65,19 @@ jobs:
           bash tools/ci/retry-gradle-central.sh "$RUNNER_TEMP/external-config-gradle" \
             ./gradlew --no-daemon -I tools/ci/require-published-dependencies.init.gradle \
             -Pnetonstream.local=false :examples:external-config-contract:linkDebugExecutableLinuxX64
-      - name: Verify registry denial, TTL expiry and recovery
-        run: python3 -Bu tools/ci/consul_contract.py
-      - name: Run CFG-01 through CFG-05
+      - name: Verify discovery, registration, CFG-01 through CFG-05 and Watch
         run: |
-          python3 -B -u tools/ci/external_config_contract.py \
-            examples/external-config-contract/build/bin/linuxX64/debugExecutable/external-config-contract.kexe
-      - name: Verify real Neton registration, TTL and rolling withdrawal
-        run: |
-          python3 -B -u tools/ci/consul_neton_contract.py \
-            examples/external-config-contract/build/bin/linuxX64/debugExecutable/external-config-contract.kexe
+          python3 -B -m unittest discover -s tools/ci -p test_discovery_tck.py
+          python3 -Bu tools/ci/discovery_tck.py \
+            examples/external-config-contract/build/bin/linuxX64/debugExecutable/external-config-contract.kexe \
+            "$RUNNER_TEMP/discovery-tck.json"
+      - name: Retain provider contract results
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: discovery-tck-${{ github.sha }}
+          path: ${{ runner.temp }}/discovery-tck.json
+          if-no-files-found: error
       - name: Retain Gradle dependency and build logs
         if: always()
         uses: actions/upload-artifact@v7.0.2

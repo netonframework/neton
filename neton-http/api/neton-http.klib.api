@@ -1,5 +1,6 @@
 // Klib ABI Dump
 // Targets: [linuxArm64, linuxX64, macosArm64, mingwX64]
+// Alias: linux => [linuxArm64, linuxX64]
 // Rendering settings:
 // - Signature version: 2
 // - Show manifest properties: true
@@ -511,6 +512,34 @@ final class neton.http.client.sse/SseParser { // neton.http.client.sse/SseParser
     final fun finish(): kotlin.collections/List<neton.http.client.sse/SseEvent> // neton.http.client.sse/SseParser.finish|finish(){}[0]
 }
 
+final class neton.http.client/DirectoryStatus { // neton.http.client/DirectoryStatus|null[0]
+    constructor <init>(kotlin/Long, kotlin/Long?, kotlin/Int, kotlin/Boolean, kotlin/Boolean, kotlin/Boolean) // neton.http.client/DirectoryStatus.<init>|<init>(kotlin.Long;kotlin.Long?;kotlin.Int;kotlin.Boolean;kotlin.Boolean;kotlin.Boolean){}[0]
+
+    final val ageMillis // neton.http.client/DirectoryStatus.ageMillis|{}ageMillis[0]
+        final fun <get-ageMillis>(): kotlin/Long? // neton.http.client/DirectoryStatus.ageMillis.<get-ageMillis>|<get-ageMillis>(){}[0]
+    final val denied // neton.http.client/DirectoryStatus.denied|{}denied[0]
+        final fun <get-denied>(): kotlin/Boolean // neton.http.client/DirectoryStatus.denied.<get-denied>|<get-denied>(){}[0]
+    final val expired // neton.http.client/DirectoryStatus.expired|{}expired[0]
+        final fun <get-expired>(): kotlin/Boolean // neton.http.client/DirectoryStatus.expired.<get-expired>|<get-expired>(){}[0]
+    final val generation // neton.http.client/DirectoryStatus.generation|{}generation[0]
+        final fun <get-generation>(): kotlin/Long // neton.http.client/DirectoryStatus.generation.<get-generation>|<get-generation>(){}[0]
+    final val stale // neton.http.client/DirectoryStatus.stale|{}stale[0]
+        final fun <get-stale>(): kotlin/Boolean // neton.http.client/DirectoryStatus.stale.<get-stale>|<get-stale>(){}[0]
+    final val usableCount // neton.http.client/DirectoryStatus.usableCount|{}usableCount[0]
+        final fun <get-usableCount>(): kotlin/Int // neton.http.client/DirectoryStatus.usableCount.<get-usableCount>|<get-usableCount>(){}[0]
+
+    final fun component1(): kotlin/Long // neton.http.client/DirectoryStatus.component1|component1(){}[0]
+    final fun component2(): kotlin/Long? // neton.http.client/DirectoryStatus.component2|component2(){}[0]
+    final fun component3(): kotlin/Int // neton.http.client/DirectoryStatus.component3|component3(){}[0]
+    final fun component4(): kotlin/Boolean // neton.http.client/DirectoryStatus.component4|component4(){}[0]
+    final fun component5(): kotlin/Boolean // neton.http.client/DirectoryStatus.component5|component5(){}[0]
+    final fun component6(): kotlin/Boolean // neton.http.client/DirectoryStatus.component6|component6(){}[0]
+    final fun copy(kotlin/Long = ..., kotlin/Long? = ..., kotlin/Int = ..., kotlin/Boolean = ..., kotlin/Boolean = ..., kotlin/Boolean = ...): neton.http.client/DirectoryStatus // neton.http.client/DirectoryStatus.copy|copy(kotlin.Long;kotlin.Long?;kotlin.Int;kotlin.Boolean;kotlin.Boolean;kotlin.Boolean){}[0]
+    final fun equals(kotlin/Any?): kotlin/Boolean // neton.http.client/DirectoryStatus.equals|equals(kotlin.Any?){}[0]
+    final fun hashCode(): kotlin/Int // neton.http.client/DirectoryStatus.hashCode|hashCode(){}[0]
+    final fun toString(): kotlin/String // neton.http.client/DirectoryStatus.toString|toString(){}[0]
+}
+
 final class neton.http.client/DiscoveredHttpClient : neton.http.client/HttpClient { // neton.http.client/DiscoveredHttpClient|null[0]
     constructor <init>(kotlin/String, neton.http.client/ServiceAddressDirectory, neton.http.client/HttpClientProvider, neton.http.client/OutboundAddressPolicy, kotlin/Long = ..., kotlin/Int = ...) // neton.http.client/DiscoveredHttpClient.<init>|<init>(kotlin.String;neton.http.client.ServiceAddressDirectory;neton.http.client.HttpClientProvider;neton.http.client.OutboundAddressPolicy;kotlin.Long;kotlin.Int){}[0]
 
@@ -769,6 +798,7 @@ final class neton.http.client/ServiceAddressDirectory { // neton.http.client/Ser
 
     final fun resolverFor(kotlin/String): neton.http.client/HostResolver // neton.http.client/ServiceAddressDirectory.resolverFor|resolverFor(kotlin.String){}[0]
     final suspend fun snapshot(): neton.http.client/ServiceAddressSnapshot // neton.http.client/ServiceAddressDirectory.snapshot|snapshot(){}[0]
+    final suspend fun status(): neton.http.client/DirectoryStatus // neton.http.client/ServiceAddressDirectory.status|status(){}[0]
 }
 
 final class neton.http.client/ServiceAddressSnapshot { // neton.http.client/ServiceAddressSnapshot|null[0]
@@ -787,6 +817,10 @@ final class neton.http.client/ServiceClients { // neton.http.client/ServiceClien
     final fun endpoint(kotlin/String): neton.http.client/ServiceEndpoint // neton.http.client/ServiceClients.endpoint|endpoint(kotlin.String){}[0]
     final fun service(kotlin/String, kotlin/String, neton.http.client/ServiceAddressSource = ..., neton.http.client/OutboundAddressPolicy = ..., kotlin/Long = ..., kotlin/Long = ..., kotlin/Int = ..., kotlin/Int = ..., kotlin/Function0<kotlin/String>? = ..., neton.http.client/HttpClientProvider = ..., neton.http.client/ServiceAddressDirectory = ...): neton.http.client/ServiceEndpoint // neton.http.client/ServiceClients.service|service(kotlin.String;kotlin.String;neton.http.client.ServiceAddressSource;neton.http.client.OutboundAddressPolicy;kotlin.Long;kotlin.Long;kotlin.Int;kotlin.Int;kotlin.Function0<kotlin.String>?;neton.http.client.HttpClientProvider;neton.http.client.ServiceAddressDirectory){}[0]
     final inline fun <#A1: reified kotlin/Any> bind(#A1) // neton.http.client/ServiceClients.bind|bind(0:0){0§<kotlin.Any>}[0]
+}
+
+final class neton.http.client/ServiceDiscoveryDenied : kotlin/IllegalStateException { // neton.http.client/ServiceDiscoveryDenied|null[0]
+    constructor <init>() // neton.http.client/ServiceDiscoveryDenied.<init>|<init>(){}[0]
 }
 
 final class neton.http.client/ServiceEndpoint { // neton.http.client/ServiceEndpoint|null[0]
@@ -811,6 +845,7 @@ final class neton.http.client/ServiceResponseInvalid : kotlin/IllegalArgumentExc
 final class neton.http.config/ConsulKvConfigSource : neton.core.config/ExternalConfigSource { // neton.http.config/ConsulKvConfigSource|null[0]
     constructor <init>(kotlin/String, kotlin/String, kotlin/String, kotlin.collections/Set<kotlin/String>, kotlin/String? = ..., kotlin/Int = ..., neton.http.client/HttpClient) // neton.http.config/ConsulKvConfigSource.<init>|<init>(kotlin.String;kotlin.String;kotlin.String;kotlin.collections.Set<kotlin.String>;kotlin.String?;kotlin.Int;neton.http.client.HttpClient){}[0]
 
+    final fun changes(): kotlinx.coroutines.flow/Flow<kotlin/Unit> // neton.http.config/ConsulKvConfigSource.changes|changes(){}[0]
     final suspend fun currentRelease(): kotlin/String // neton.http.config/ConsulKvConfigSource.currentRelease|currentRelease(){}[0]
     final suspend fun readRelease(kotlin/String): kotlin.collections/Map<kotlin/String, kotlin/String> // neton.http.config/ConsulKvConfigSource.readRelease|readRelease(kotlin.String){}[0]
 }
@@ -1192,3 +1227,11 @@ final suspend fun (neton.http.client/HttpClient).neton.http.diagnostics/requestW
 final suspend fun neton.http.diagnostics/currentHttpTrace(): neton.http.diagnostics/HttpTraceContext? // neton.http.diagnostics/currentHttpTrace|currentHttpTrace(){}[0]
 final suspend fun neton.http/runRateLimitPreHandle(neton.core.interfaces/RouteDefinition, neton.core.http/HttpContext, neton.core.interfaces/RateLimitGate?): kotlin/Boolean // neton.http/runRateLimitPreHandle|runRateLimitPreHandle(neton.core.interfaces.RouteDefinition;neton.core.http.HttpContext;neton.core.interfaces.RateLimitGate?){}[0]
 final suspend fun neton.http/runSecurityPreHandle(neton.core.interfaces/RouteDefinition, neton.core.http/HttpContext, neton.core.interfaces/RequestContext, neton.core.interfaces/SecurityConfiguration?, neton.core.interfaces/RouteGroupSecurityConfigs? = ...) // neton.http/runSecurityPreHandle|runSecurityPreHandle(neton.core.interfaces.RouteDefinition;neton.core.http.HttpContext;neton.core.interfaces.RequestContext;neton.core.interfaces.SecurityConfiguration?;neton.core.interfaces.RouteGroupSecurityConfigs?){}[0]
+
+// Targets: [linux, macosArm64]
+final class neton.http.config/PosixConfigCache : neton.core.config/ConfigReleaseCache { // neton.http.config/PosixConfigCache|null[0]
+    constructor <init>(kotlin/String, kotlin/String, kotlin/String, kotlin/String, kotlin.collections/Set<kotlin/String>, kotlin/ByteArray, kotlin/Long, kotlin/Function0<kotlin/Long> = ...) // neton.http.config/PosixConfigCache.<init>|<init>(kotlin.String;kotlin.String;kotlin.String;kotlin.String;kotlin.collections.Set<kotlin.String>;kotlin.ByteArray;kotlin.Long;kotlin.Function0<kotlin.Long>){}[0]
+
+    final fun restore(): kotlin/Pair<kotlin/String, kotlin.collections/Map<kotlin/String, kotlin/String>> // neton.http.config/PosixConfigCache.restore|restore(){}[0]
+    final fun store(kotlin/String, kotlin.collections/Map<kotlin/String, kotlin/String>) // neton.http.config/PosixConfigCache.store|store(kotlin.String;kotlin.collections.Map<kotlin.String,kotlin.String>){}[0]
+}

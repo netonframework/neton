@@ -351,6 +351,47 @@ final enum class neton.core.component/NetonLifecycleState : kotlin/Enum<neton.co
     final fun values(): kotlin/Array<neton.core.component/NetonLifecycleState> // neton.core.component/NetonLifecycleState.values|values#static(){}[0]
 }
 
+final enum class neton.core.config/ConfigDrift : kotlin/Enum<neton.core.config/ConfigDrift> { // neton.core.config/ConfigDrift|null[0]
+    enum entry DEGRADED // neton.core.config/ConfigDrift.DEGRADED|null[0]
+    enum entry DIFFERENT_GROUP // neton.core.config/ConfigDrift.DIFFERENT_GROUP|null[0]
+    enum entry NONE // neton.core.config/ConfigDrift.NONE|null[0]
+    enum entry OVERRIDES // neton.core.config/ConfigDrift.OVERRIDES|null[0]
+    enum entry RELEASE // neton.core.config/ConfigDrift.RELEASE|null[0]
+    enum entry UNKNOWN // neton.core.config/ConfigDrift.UNKNOWN|null[0]
+
+    final val entries // neton.core.config/ConfigDrift.entries|#static{}entries[0]
+        final fun <get-entries>(): kotlin.enums/EnumEntries<neton.core.config/ConfigDrift> // neton.core.config/ConfigDrift.entries.<get-entries>|<get-entries>#static(){}[0]
+
+    final fun valueOf(kotlin/String): neton.core.config/ConfigDrift // neton.core.config/ConfigDrift.valueOf|valueOf#static(kotlin.String){}[0]
+    final fun values(): kotlin/Array<neton.core.config/ConfigDrift> // neton.core.config/ConfigDrift.values|values#static(){}[0]
+}
+
+final enum class neton.core.config/ConfigHealth : kotlin/Enum<neton.core.config/ConfigHealth> { // neton.core.config/ConfigHealth|null[0]
+    enum entry CURRENT // neton.core.config/ConfigHealth.CURRENT|null[0]
+    enum entry DEGRADED // neton.core.config/ConfigHealth.DEGRADED|null[0]
+    enum entry DENIED // neton.core.config/ConfigHealth.DENIED|null[0]
+    enum entry PENDING_RESTART // neton.core.config/ConfigHealth.PENDING_RESTART|null[0]
+    enum entry REJECTED // neton.core.config/ConfigHealth.REJECTED|null[0]
+
+    final val entries // neton.core.config/ConfigHealth.entries|#static{}entries[0]
+        final fun <get-entries>(): kotlin.enums/EnumEntries<neton.core.config/ConfigHealth> // neton.core.config/ConfigHealth.entries.<get-entries>|<get-entries>#static(){}[0]
+
+    final fun valueOf(kotlin/String): neton.core.config/ConfigHealth // neton.core.config/ConfigHealth.valueOf|valueOf#static(kotlin.String){}[0]
+    final fun values(): kotlin/Array<neton.core.config/ConfigHealth> // neton.core.config/ConfigHealth.values|values#static(){}[0]
+}
+
+final enum class neton.core.config/ConfigOrigin : kotlin/Enum<neton.core.config/ConfigOrigin> { // neton.core.config/ConfigOrigin|null[0]
+    enum entry CACHE // neton.core.config/ConfigOrigin.CACHE|null[0]
+    enum entry DEFAULTS // neton.core.config/ConfigOrigin.DEFAULTS|null[0]
+    enum entry REMOTE // neton.core.config/ConfigOrigin.REMOTE|null[0]
+
+    final val entries // neton.core.config/ConfigOrigin.entries|#static{}entries[0]
+        final fun <get-entries>(): kotlin.enums/EnumEntries<neton.core.config/ConfigOrigin> // neton.core.config/ConfigOrigin.entries.<get-entries>|<get-entries>#static(){}[0]
+
+    final fun valueOf(kotlin/String): neton.core.config/ConfigOrigin // neton.core.config/ConfigOrigin.valueOf|valueOf#static(kotlin.String){}[0]
+    final fun values(): kotlin/Array<neton.core.config/ConfigOrigin> // neton.core.config/ConfigOrigin.values|values#static(){}[0]
+}
+
 final enum class neton.core.config/ConfigSource : kotlin/Enum<neton.core.config/ConfigSource> { // neton.core.config/ConfigSource|null[0]
     enum entry CLI // neton.core.config/ConfigSource.CLI|null[0]
     enum entry ENV // neton.core.config/ConfigSource.ENV|null[0]
@@ -671,6 +712,11 @@ abstract interface neton.core.component/NetonLifecycle { // neton.core.component
 abstract interface neton.core.component/NetonServingLifecycle : neton.core.component/NetonLifecycle { // neton.core.component/NetonServingLifecycle|null[0]
     abstract suspend fun beforeDrain() // neton.core.component/NetonServingLifecycle.beforeDrain|beforeDrain(){}[0]
     abstract suspend fun onServing() // neton.core.component/NetonServingLifecycle.onServing|onServing(){}[0]
+}
+
+abstract interface neton.core.config/ConfigReleaseCache { // neton.core.config/ConfigReleaseCache|null[0]
+    abstract fun restore(): kotlin/Pair<kotlin/String, kotlin.collections/Map<kotlin/String, kotlin/String>> // neton.core.config/ConfigReleaseCache.restore|restore(){}[0]
+    abstract fun store(kotlin/String, kotlin.collections/Map<kotlin/String, kotlin/String>) // neton.core.config/ConfigReleaseCache.store|store(kotlin.String;kotlin.collections.Map<kotlin.String,kotlin.String>){}[0]
 }
 
 abstract interface neton.core.config/ExternalConfigSource { // neton.core.config/ExternalConfigSource|null[0]
@@ -1325,6 +1371,10 @@ final class neton.core.component/TlsConfigBuilder { // neton.core.component/TlsC
         final fun <set-privateKeyPath>(kotlin/String?) // neton.core.component/TlsConfigBuilder.privateKeyPath.<set-privateKeyPath>|<set-privateKeyPath>(kotlin.String?){}[0]
 }
 
+final class neton.core.config/ConfigAccessDenied : kotlin/IllegalStateException { // neton.core.config/ConfigAccessDenied|null[0]
+    constructor <init>() // neton.core.config/ConfigAccessDenied.<init>|<init>(){}[0]
+}
+
 final class neton.core.config/ConfigOverrideException : kotlin/Exception { // neton.core.config/ConfigOverrideException|null[0]
     constructor <init>(kotlin.collections/List<neton.core.config/UnknownConfigOverride>) // neton.core.config/ConfigOverrideException.<init>|<init>(kotlin.collections.List<neton.core.config.UnknownConfigOverride>){}[0]
 
@@ -1357,6 +1407,45 @@ final class neton.core.config/ConfigRegistry { // neton.core.config/ConfigRegist
     final fun snapshot(): neton.core.config/ExternalConfigSnapshot // neton.core.config/ConfigRegistry.snapshot|snapshot(){}[0]
 }
 
+final class neton.core.config/ConfigSourcePolicy : neton.core.config/ExternalConfigSource { // neton.core.config/ConfigSourcePolicy|null[0]
+    constructor <init>(neton.core.config/ExternalConfigSource, neton.core.config/ConfigReleaseCache? = ..., kotlin.collections/Map<kotlin/String, kotlin/String>? = ..., kotlinx.coroutines.flow/Flow<kotlin/Unit>? = ...) // neton.core.config/ConfigSourcePolicy.<init>|<init>(neton.core.config.ExternalConfigSource;neton.core.config.ConfigReleaseCache?;kotlin.collections.Map<kotlin.String,kotlin.String>?;kotlinx.coroutines.flow.Flow<kotlin.Unit>?){}[0]
+
+    final suspend fun currentRelease(): kotlin/String // neton.core.config/ConfigSourcePolicy.currentRelease|currentRelease(){}[0]
+    final suspend fun readRelease(kotlin/String): kotlin.collections/Map<kotlin/String, kotlin/String> // neton.core.config/ConfigSourcePolicy.readRelease|readRelease(kotlin.String){}[0]
+}
+
+final class neton.core.config/ConfigStatus { // neton.core.config/ConfigStatus|null[0]
+    constructor <init>(neton.core.config/ConfigOrigin, kotlin/String, kotlin/String?, neton.core.config/ConfigHealth, kotlin/Long?, kotlin/Long?, kotlin/Boolean) // neton.core.config/ConfigStatus.<init>|<init>(neton.core.config.ConfigOrigin;kotlin.String;kotlin.String?;neton.core.config.ConfigHealth;kotlin.Long?;kotlin.Long?;kotlin.Boolean){}[0]
+
+    final val active // neton.core.config/ConfigStatus.active|{}active[0]
+        final fun <get-active>(): kotlin/String // neton.core.config/ConfigStatus.active.<get-active>|<get-active>(){}[0]
+    final val cacheWriteFailed // neton.core.config/ConfigStatus.cacheWriteFailed|{}cacheWriteFailed[0]
+        final fun <get-cacheWriteFailed>(): kotlin/Boolean // neton.core.config/ConfigStatus.cacheWriteFailed.<get-cacheWriteFailed>|<get-cacheWriteFailed>(){}[0]
+    final val confirmedMillis // neton.core.config/ConfigStatus.confirmedMillis|{}confirmedMillis[0]
+        final fun <get-confirmedMillis>(): kotlin/Long? // neton.core.config/ConfigStatus.confirmedMillis.<get-confirmedMillis>|<get-confirmedMillis>(){}[0]
+    final val health // neton.core.config/ConfigStatus.health|{}health[0]
+        final fun <get-health>(): neton.core.config/ConfigHealth // neton.core.config/ConfigStatus.health.<get-health>|<get-health>(){}[0]
+    final val observed // neton.core.config/ConfigStatus.observed|{}observed[0]
+        final fun <get-observed>(): kotlin/String? // neton.core.config/ConfigStatus.observed.<get-observed>|<get-observed>(){}[0]
+    final val origin // neton.core.config/ConfigStatus.origin|{}origin[0]
+        final fun <get-origin>(): neton.core.config/ConfigOrigin // neton.core.config/ConfigStatus.origin.<get-origin>|<get-origin>(){}[0]
+    final val retryMillis // neton.core.config/ConfigStatus.retryMillis|{}retryMillis[0]
+        final fun <get-retryMillis>(): kotlin/Long? // neton.core.config/ConfigStatus.retryMillis.<get-retryMillis>|<get-retryMillis>(){}[0]
+
+    final fun compare(neton.core.config/ConfigStatus, kotlin/Boolean, kotlin/Boolean?): neton.core.config/ConfigDrift // neton.core.config/ConfigStatus.compare|compare(neton.core.config.ConfigStatus;kotlin.Boolean;kotlin.Boolean?){}[0]
+    final fun component1(): neton.core.config/ConfigOrigin // neton.core.config/ConfigStatus.component1|component1(){}[0]
+    final fun component2(): kotlin/String // neton.core.config/ConfigStatus.component2|component2(){}[0]
+    final fun component3(): kotlin/String? // neton.core.config/ConfigStatus.component3|component3(){}[0]
+    final fun component4(): neton.core.config/ConfigHealth // neton.core.config/ConfigStatus.component4|component4(){}[0]
+    final fun component5(): kotlin/Long? // neton.core.config/ConfigStatus.component5|component5(){}[0]
+    final fun component6(): kotlin/Long? // neton.core.config/ConfigStatus.component6|component6(){}[0]
+    final fun component7(): kotlin/Boolean // neton.core.config/ConfigStatus.component7|component7(){}[0]
+    final fun copy(neton.core.config/ConfigOrigin = ..., kotlin/String = ..., kotlin/String? = ..., neton.core.config/ConfigHealth = ..., kotlin/Long? = ..., kotlin/Long? = ..., kotlin/Boolean = ...): neton.core.config/ConfigStatus // neton.core.config/ConfigStatus.copy|copy(neton.core.config.ConfigOrigin;kotlin.String;kotlin.String?;neton.core.config.ConfigHealth;kotlin.Long?;kotlin.Long?;kotlin.Boolean){}[0]
+    final fun equals(kotlin/Any?): kotlin/Boolean // neton.core.config/ConfigStatus.equals|equals(kotlin.Any?){}[0]
+    final fun hashCode(): kotlin/Int // neton.core.config/ConfigStatus.hashCode|hashCode(){}[0]
+    final fun toString(): kotlin/String // neton.core.config/ConfigStatus.toString|toString(){}[0]
+}
+
 final class neton.core.config/ConfigTypeException : kotlin/Exception { // neton.core.config/ConfigTypeException|null[0]
     constructor <init>(kotlin/String, kotlin/String, kotlin/Any?, neton.core.config/ConfigSource, kotlin/String = ...) // neton.core.config/ConfigTypeException.<init>|<init>(kotlin.String;kotlin.String;kotlin.Any?;neton.core.config.ConfigSource;kotlin.String){}[0]
 
@@ -1372,8 +1461,13 @@ final class neton.core.config/ConfigTypeException : kotlin/Exception { // neton.
         final fun <get-source>(): neton.core.config/ConfigSource // neton.core.config/ConfigTypeException.source.<get-source>|<get-source>(){}[0]
 }
 
+final class neton.core.config/ConfigUnavailable : kotlin/IllegalStateException { // neton.core.config/ConfigUnavailable|null[0]
+    constructor <init>() // neton.core.config/ConfigUnavailable.<init>|<init>(){}[0]
+}
+
 final class neton.core.config/ExternalConfig { // neton.core.config/ExternalConfig|null[0]
     final fun snapshot(): neton.core.config/ExternalConfigSnapshot // neton.core.config/ExternalConfig.snapshot|snapshot(){}[0]
+    final fun status(): neton.core.config/ConfigStatus // neton.core.config/ExternalConfig.status|status(){}[0]
 }
 
 final class neton.core.config/ExternalConfigSnapshot { // neton.core.config/ExternalConfigSnapshot|null[0]

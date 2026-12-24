@@ -1,6 +1,13 @@
 package neton.http.config
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
+import neton.core.config.ConfigUnavailable
+import neton.core.config.ConfigAccessDenied
+import neton.http.client.HttpClientException
+import neton.http.client.HttpClientError
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -70,18 +77,37 @@ class ConsulKvConfigSource(
         }
     }
 
-    private suspend fun get(key: String, limit: Int): ByteArray {
+    /** A blocking index is a refresh hint only. A regression requires a new baseline. */
+    fun changes(): Flow<Unit> = flow {
+        var index = 0uL
+        while (true) {
+            var next = 0uL
+            checked {
+                get("current", 128, "&index=$index&wait=2s") {
+                    next = it["X-Consul-Index"]?.toULongOrNull() ?: error("Missing index")
+                }
+            }
+            if (next != index || index == 0uL) emit(Unit)
+            index = if (next < index) 0uL else next.coerceAtLeast(1uL)
+            delay(200)
+        }
+    }
+
+    private suspend fun get(key: String, limit: Int, query: String = "", observe: (HttpHeaders) -> Unit = {}): ByteArray {
         val chunks = mutableListOf<ByteArray>()
         var size = 0
         var complete = false
         client.stream(HttpClientRequest(
             method = HttpClientMethod.Get,
-            url = "$endpoint/v1/kv/$prefix/$key?raw&consistent",
+            url = "$endpoint/v1/kv/$prefix/$key?raw&consistent$query",
             headers = headers,
             timeout = timeout,
         )).collect { chunk ->
             when (chunk) {
-                is HttpClientStreamChunk.Start -> check(chunk.statusCode == 200)
+                is HttpClientStreamChunk.Start -> {
+                    checkStatus(chunk.statusCode)
+                    observe(chunk.headers)
+                }
                 is HttpClientStreamChunk.Bytes -> {
                     require(chunk.bytes.size <= limit - size)
                     size += chunk.bytes.size
@@ -101,10 +127,31 @@ class ConsulKvConfigSource(
         return result
     }
 
+    private fun checkStatus(status: Int) {
+        when (status) {
+            200 -> Unit
+            401, 403 -> throw ConfigAccessDenied()
+            502, 503, 504 -> throw ConfigUnavailable()
+            else -> error("Consul configuration read failed")
+        }
+    }
+
     private suspend inline fun <T> checked(block: () -> T): T = try {
         block()
     } catch (error: CancellationException) {
         throw error
+    } catch (error: ConfigAccessDenied) {
+        throw error
+    } catch (error: ConfigUnavailable) {
+        throw error
+    } catch (error: HttpClientException) {
+        when (val failure = error.error) {
+            is HttpClientError.Http -> checkStatus(failure.statusCode)
+            is HttpClientError.Timeout -> throw ConfigUnavailable()
+            is HttpClientError.Network -> if (endpoint.startsWith("http://")) throw ConfigUnavailable()
+            else -> Unit
+        }
+        error("Consul configuration read failed")
     } catch (_: Exception) {
         // The HTTP exception or parser error may contain config content or an upstream error body.
         throw IllegalStateException("Consul configuration read failed")

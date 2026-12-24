@@ -1,5 +1,6 @@
 """Run CFG acceptance against a disposable real Consul and native Neton fixture."""
 import hashlib
+import secrets
 import json
 import os
 import socket
@@ -17,6 +18,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener
 
 from consul_contract import local_ports
+from discovery_tck import precedence_and_rejection
 
 
 PREFIX = "/v1/kv/neton/config/fixture/test/"
@@ -64,6 +66,7 @@ def denied(fn):
 class FaultProxy:
     def __init__(self, origin):
         self.down = False
+        self.failure_status = None
         self.rule = None
         self.paths = []
         proxy = self
@@ -76,6 +79,11 @@ class FaultProxy:
 
             def do_GET(self):
                 proxy.paths.append(self.path)
+                if proxy.failure_status is not None:
+                    self.send_response(proxy.failure_status)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
                 rule = proxy.rule
                 try:
                     if proxy.down:
@@ -168,6 +176,7 @@ def run(binary, stack, work):
             index = 0
         assert admin_call(PREFIX + f"current?cas={index}", "PUT", release.encode()) == "true"
 
+    cache_key = secrets.token_hex(32)
     def instance(label, proxy, override=None, cli=None, enabled=True, ready=True):
         directory = work / label
         (directory / "config").mkdir(parents=True, exist_ok=True)
@@ -180,6 +189,10 @@ def run(binary, stack, work):
         env = {**os.environ, "FIXTURE_PORT": str(port), "FIXTURE_TOKEN": token, "NETON_ENV": "test"}
         env["FIXTURE_CONSUL"] = proxy.url
         env["FIXTURE_DISABLE"] = "0" if enabled else "1"
+        env["FIXTURE_WATCH"] = "1" if label == "watch" else "0"
+        if label.startswith("cache-"):
+            env["FIXTURE_CACHE_PATH"] = str(work / "last-good")
+            env["FIXTURE_CACHE_KEY"] = cache_key
         if override:
             env["NETON_LEFT__X"] = override
         log = directory / "output"
@@ -211,19 +224,9 @@ def run(binary, stack, work):
     p1, p2 = FaultProxy(origin), FaultProxy(origin)
     stack.callback(p1.close)
     stack.callback(p2.close)
-    publish("Base", "base", environment="", extra='optional = "present"\n')
-    base = instance("base", p2)
-    assert state(base)[4:] == ["base", "base", "present"]
-    publish("A", "a")
-    applied(base, "A")
-    assert state(base)[-1] == "default"
-    stop(base[0])
-    a, b = instance("one", p1, "variable"), instance("two", p2, "variable", "cli")
-    assert state(a) == ["A", "a", "a", "cold0", "variable", "variable", "default"]
-    assert state(b) == ["A", "a", "a", "cold0", "cli", "cli", "default"]
-    plain = instance("plain", p2)
-    assert state(plain)[4:6] == ["env", "env"]
-    stop(plain[0])
+    a, b = precedence_and_rejection(
+        publish, lambda label, lane, *args: instance(label, (p1, p2)[lane], *args),
+        state, applied, lambda node: stop(node[0]), until, lambda node: len(lines(node, "rejected")))
     disabled_proxy = FaultProxy(origin)
     stack.callback(disabled_proxy.close)
     local = instance("local", disabled_proxy, enabled=False)
@@ -232,12 +235,6 @@ def run(binary, stack, work):
     assert not disabled_proxy.paths
     print("CFG-01 precedence, removed keys, startup overlay and ACL passed")
 
-    for index, defect in enumerate(("missing", "digest", "validate")):
-        counts = [len(lines(node, "rejected")) for node in (a, b)]
-        publish(f"bad{index}", "bad", defect=defect)
-        for node, count in zip((a, b), counts):
-            until(lambda: len(lines(node, "rejected")) > count, f"{defect} rejected")
-            assert state(node)[0:3] == ["A", "a", "a"]
     dead = instance("bad-cold", p2, ready=False)
     assert dead[0].wait(10) != 0
     assert state(a)[0] == state(b)[0] == "A"
@@ -419,6 +416,31 @@ def run(binary, stack, work):
     new_b = instance("two-restarted", p2)
     assert state(new_b)[:4] == ["Restart", "restarted", "restarted", "cold1"]
     print("CFG-05 whole-group rolling restart passed")
+    # Connect directly so the real Consul blocking index reaches the watcher.
+    from types import SimpleNamespace
+    watcher = instance("watch", SimpleNamespace(url=origin))
+    until(lambda: len(lines(watcher, "attempt.done")) >= 1, "watch initial index")
+    publish("Watched", "fresh", cold="cold1")
+    until(lambda: state(watcher)[:4] == ["Watched", "fresh", "fresh", "cold1"],
+          "blocking notification before 60s poll", timeout=10)
+    assert call(watcher[1], "/diagnostic") == "REMOTE|Watched|CURRENT"
+    stop(watcher[0])
+    print("B5_WATCH_OK")
+    cached = instance("cache-seed", p2)
+    stop(cached[0])
+    saved = (work / "last-good").read_bytes()
+    p2.failure_status = 503
+    restored = instance("cache-restart", p2, cli="reapplied")
+    assert state(restored)[:5] == ["Watched", "fresh", "fresh", "cold1", "reapplied"]
+    assert call(restored[1], "/diagnostic") == "CACHE|Watched|DEGRADED"
+    assert (work / "last-good").read_bytes() == saved
+    p2.failure_status = None
+    until(lambda: call(restored[1], "/diagnostic") == "REMOTE|Watched|CURRENT", "cache revalidated")
+    stop(restored[0])
+    p2.failure_status = 403
+    denied_start = instance("cache-denied", p2, ready=False)
+    assert denied_start[0].wait(10) != 0
+    print("B5_CACHE_OK")
 
 
 if __name__ == "__main__":

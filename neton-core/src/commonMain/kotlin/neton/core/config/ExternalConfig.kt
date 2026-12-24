@@ -8,6 +8,9 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.collect
+import kotlin.time.Clock
 import kotlinx.coroutines.withTimeoutOrNull
 import neton.core.CoreLog
 import kotlin.concurrent.AtomicReference
@@ -63,12 +66,48 @@ class ExternalConfig internal constructor(
     private lateinit var localFiles: Map<String, String?>
     private var activeFiles: Map<String, String> = emptyMap()
     private var attempt = 0L
+    private val policy = source as? ConfigSourcePolicy
+    private val status = AtomicReference<ConfigStatus?>(null)
+    private var observed: String? = null
+
+    fun status(): ConfigStatus = checkNotNull(status.value)
+
+    private fun confirm(candidate: Candidate) {
+        val now = Clock.System.now().toEpochMilliseconds()
+        val cacheFailed = try {
+            policy?.cache?.store(candidate.snapshot.release, candidate.files.toMap())
+            false
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            event("cache_failed", attempt, candidate.snapshot.release)
+            true
+        }
+        status.value = ConfigStatus(ConfigOrigin.REMOTE, candidate.snapshot.release, candidate.snapshot.release,
+            ConfigHealth.CURRENT, now, null, cacheFailed)
+    }
 
     fun snapshot(): ExternalConfigSnapshot = checkNotNull(state.value)
 
     internal suspend fun initialize(): Map<String, String?> {
+        var origin = ConfigOrigin.REMOTE
         val initial = try {
-            load("startup")
+            try {
+                load("startup")
+            } catch (unavailable: PointerUnavailable) {
+                val (id, files) = when {
+                    policy?.cache != null -> {
+                        origin = ConfigOrigin.CACHE
+                        policy.cache.restore()
+                    }
+                    policy?.defaults != null -> {
+                        origin = ConfigOrigin.DEFAULTS
+                        "defaults" to policy.defaults
+                    }
+                    else -> throw unavailable
+                }
+                prepareCandidate(id, files.toMap())
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
@@ -77,18 +116,40 @@ class ExternalConfig internal constructor(
         startupFiles = initial.files
         activeFiles = initial.files
         state.value = initial.snapshot
+        if (origin == ConfigOrigin.REMOTE) confirm(initial)
+        else {
+            status.value = ConfigStatus(origin, initial.snapshot.release, null, ConfigHealth.DEGRADED, null, null, false)
+            event("degraded", attempt, initial.snapshot.release)
+        }
         return localFiles + startupFiles
     }
 
     internal fun start(scope: CoroutineScope) {
         check(worker == null)
         worker = scope.launch {
+            val hints = Channel<Unit>(Channel.CONFLATED)
+            policy?.changes?.let { changes ->
+                launch {
+                    while (true) {
+                        try {
+                            changes.collect { hints.trySend(Unit) }
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            event("watch_failed", 0)
+                        }
+                        delay(pollMillis)
+                        hints.trySend(Unit)
+                    }
+                }
+            }
             var retry = false
             var backoff = retryMillis
             // A single owner awaits reads, cleanup and delay. There is no detached timer callback.
             while (true) {
                 if (retry) event("retry.scheduled", attempt + 1)
-                delay(if (retry) backoff else pollMillis)
+                if (retry || policy?.changes == null) delay(if (retry) backoff else pollMillis)
+                else withTimeoutOrNull(pollMillis) { hints.receive() }
                 currentCoroutineContext().ensureActive()
                 val trigger = if (retry) "retry" else "poll"
                 val id = attempt + 1
@@ -98,20 +159,29 @@ class ExternalConfig internal constructor(
                     if (candidate != null) {
                         if (candidate.files.any { (key, value) -> key !in hotFiles && activeFiles[key] != value }) {
                             event("pending_restart", attempt, candidate.snapshot.release)
+                            status.value = status().copy(observed = candidate.snapshot.release,
+                                health = ConfigHealth.PENDING_RESTART, retryMillis = null)
                         } else {
                             activeFiles = candidate.files
                             state.value = candidate.snapshot
+                            confirm(candidate)
                             event("applied", attempt, candidate.snapshot.release)
                         }
-                    }
+                    } else status.value = status().copy(observed = snapshot().release, health = ConfigHealth.CURRENT,
+                        confirmedMillis = Clock.System.now().toEpochMilliseconds(), retryMillis = null)
                     if (retry) event("retry.recovered", attempt, snapshot().release)
                     retry = false
                     backoff = retryMillis
                 } catch (e: CancellationException) {
                     throw e
-                } catch (_: Exception) {
+                } catch (failure: Exception) {
                     event("rejected", attempt, snapshot().release)
                     if (retry) backoff = minOf(backoff * 2, 30_000)
+                    status.value = status().copy(observed = observed, retryMillis = backoff, health = when (failure) {
+                        is PointerUnavailable, is ConfigUnavailable -> ConfigHealth.DEGRADED
+                        is ConfigAccessDenied -> ConfigHealth.DENIED
+                        else -> ConfigHealth.REJECTED
+                    })
                     retry = true
                 } finally {
                     event("attempt.done", id)
@@ -127,13 +197,33 @@ class ExternalConfig internal constructor(
     private suspend fun load(trigger: String): Candidate? = withTimeoutOrNull(15_000) {
         val id = ++attempt
         event("read.$trigger", id)
-        var release = source.currentRelease()
+        observed = null
+        var release = try {
+            source.currentRelease()
+        } catch (_: ConfigUnavailable) {
+            throw PointerUnavailable()
+        }
         // Bound consecutive supersessions without waiting for a new publication notification.
         repeat(8) {
             require(RELEASE.matches(release))
-            if (release == state.value?.release) return@withTimeoutOrNull LoadResult(null)
+            observed = release
+            if (release == state.value?.release && status.value?.origin == ConfigOrigin.REMOTE)
+                return@withTimeoutOrNull LoadResult(null)
             event("observed", id, release)
             val files = source.readRelease(release).toMap()
+            val candidate = prepareCandidate(release, files)
+            event("recheck", id, release)
+            val confirmed = source.currentRelease()
+            if (confirmed == release) return@withTimeoutOrNull LoadResult(candidate)
+            release = confirmed
+        }
+        error("External configuration pointer changed repeatedly")
+    }.let { result -> (result ?: error("External configuration read timed out")).candidate }
+
+    private class PointerUnavailable : Exception()
+
+    private fun prepareCandidate(release: String, files: Map<String, String>): Candidate {
+            require(RELEASE.matches(release))
             require(files.isNotEmpty() && files.keys.all { FILE.matches(it) })
             require(files.keys.containsAll(hotFiles)) { "Hot files must belong to the managed release" }
             if (::startupFiles.isInitialized) require(files.keys == startupFiles.keys)
@@ -144,13 +234,8 @@ class ExternalConfig internal constructor(
             typedValidation?.invoke(snapshot)
             validate(snapshot)
             snapshot.seal()
-            event("recheck", id, release)
-            val confirmed = source.currentRelease()
-            if (confirmed == release) return@withTimeoutOrNull LoadResult(Candidate(files, snapshot))
-            release = confirmed
-        }
-        error("External configuration pointer changed repeatedly")
-    }.let { result -> (result ?: error("External configuration read timed out")).candidate }
+            return Candidate(files, snapshot)
+    }
 
     private fun captureLocal(files: Set<String>): Map<String, String?> =
         files.map { it.substringBefore('.') }.distinct().flatMap { name ->
@@ -175,6 +260,7 @@ class ExternalConfig internal constructor(
         when (kind) {
             "read.poll", "observed", "recheck", "attempt.done" -> log.debug(message, fields)
             "rejected" -> log.warn(message, fields)
+            "cache_failed", "degraded", "watch_failed" -> log.warn(message, fields)
             else -> log.info(message, fields)
         }
     }

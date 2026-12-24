@@ -4,10 +4,12 @@ import kotlinx.coroutines.withTimeout
 import neton.core.Neton
 import neton.core.config.ConfigLoader
 import neton.core.config.ExternalConfig
+import neton.core.config.ConfigSourcePolicy
 import neton.core.config.getEnv
 import neton.http.client.HttpClient
 import neton.http.client.create
 import neton.http.config.ConsulKvConfigSource
+import neton.http.config.PosixConfigCache
 import neton.http.http
 import neton.routing.get
 import neton.routing.routing
@@ -23,13 +25,20 @@ fun main(args: Array<String>) {
     try {
         Neton.run(args) {
             if (endpoint != null) {
+                val watch = getEnv("FIXTURE_WATCH") == "1"
+                val managed = setOf("left.conf", "left.test.conf", "right.conf", "cold.conf")
+                val source = ConsulKvConfigSource(
+                    endpoint, "fixture", "test", managed,
+                    getEnv("FIXTURE_TOKEN"), client = checkNotNull(client),
+                )
+                val cache = getEnv("FIXTURE_CACHE_PATH")?.let {
+                    PosixConfigCache(it, "fixture", "test", endpoint, managed,
+                        checkNotNull(getEnv("FIXTURE_CACHE_KEY")).encodeToByteArray(), 120_000)
+                }
                 externalConfig(
-                    ConsulKvConfigSource(
-                        endpoint, "fixture", "test", setOf("left.conf", "left.test.conf", "right.conf", "cold.conf"),
-                        getEnv("FIXTURE_TOKEN"), client = checkNotNull(client),
-                    ),
+                    ConfigSourcePolicy(source, cache, changes = if (watch) source.changes() else null),
                     hotFiles = setOf("left.conf", "left.test.conf", "right.conf"),
-                    pollMillis = 200,
+                    pollMillis = if (watch) 60_000 else 200,
                     retryMillis = 250,
                 ) { snapshot ->
                     val left = snapshot.module("left")
@@ -44,6 +53,10 @@ fun main(args: Array<String>) {
                 startupX = ConfigLoader.loadModuleConfig("left", environment = "test", args = args)?.get("x").toString()
             }
             routing {
+                get("/diagnostic") { ctx ->
+                    val status = external?.status()
+                    ctx.response.text(status?.let { "${it.origin}|${it.active}|${it.health}" } ?: "LOCAL")
+                }
                 get("/state") { ctx ->
                     val snapshot = external?.snapshot()
                     val left = snapshot?.module("left")

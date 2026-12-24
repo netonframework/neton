@@ -37,6 +37,14 @@ class ServiceAddressSnapshot internal constructor(
 
 class ServiceAddressesUnavailable internal constructor() : IllegalStateException("Service addresses are unavailable")
 
+/** Explicit denial invalidates stale eligibility, even during a subsequent outage. */
+class ServiceDiscoveryDenied : IllegalStateException("Service discovery denied")
+
+data class DirectoryStatus(
+    val generation: Long, val ageMillis: Long?, val usableCount: Int,
+    val stale: Boolean, val denied: Boolean, val expired: Boolean,
+)
+
 /**
  * One service's bounded-age directory. A confirmed empty answer supersedes all older addresses.
  * [retryDelay] also applies to failed initial reads, to coalesce failure bursts.
@@ -69,6 +77,16 @@ class ServiceAddressDirectory internal constructor(
     private var current: Entry? = null
     private var lastFailure: TimeMark? = null
     private var generation = 0L
+    private var denied = false
+
+    /** Read cached diagnostics without causing a refresh or exposing addresses. */
+    suspend fun status(): DirectoryStatus = mutex.withLock {
+        val age = current?.observedFrom?.elapsedNow()
+        val expired = age != null && age >= freshness + maxStale
+        DirectoryStatus(generation, age?.inWholeMilliseconds,
+            if (expired) 0 else current?.value?.addresses?.size ?: 0,
+            age != null && age >= freshness, denied, expired)
+    }
 
     /**
      * Use with an existing client's hostResolver. The URL, Host and TLS peer name stay unchanged.
@@ -96,6 +114,11 @@ class ServiceAddressDirectory internal constructor(
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
+        } catch (failure: ServiceDiscoveryDenied) {
+            current = null
+            denied = true
+            lastFailure = clock.markNow()
+            throw failure
         } catch (_: Exception) {
             null
         }
@@ -103,6 +126,7 @@ class ServiceAddressDirectory internal constructor(
             lastFailure = clock.markNow()
             return@withLock fallback()
         }
+        denied = false
         val next = Entry(ServiceAddressSnapshot(++generation, stale = false, addresses), started)
         current = next
         if (started.elapsedNow() >= freshness) {
@@ -114,6 +138,7 @@ class ServiceAddressDirectory internal constructor(
     }
 
     private fun fallback(): ServiceAddressSnapshot {
+        if (denied) throw ServiceDiscoveryDenied()
         val entry = current ?: throw ServiceAddressesUnavailable()
         if (entry.observedFrom.elapsedNow() >= freshness + maxStale) throw ServiceAddressesUnavailable()
         return ServiceAddressSnapshot(entry.value.generation, stale = true, entry.value.addresses)
