@@ -281,6 +281,17 @@ internal class RawClient(val port: Int, receiveTimeoutSeconds: Int = 10) {
         return n == 0
     }
 
+    fun remainingUntilEof(): String {
+        val chunk = ByteArray(1024)
+        while (buffer.size < 8192) {
+            val n = receive(chunk)
+            check(n >= 0) { "Expected EOF, errno=${platform.posix.errno}" }
+            if (n == 0) return buffer.decodeToString()
+            buffer += chunk.copyOfRange(0, n)
+        }
+        error("Unexpected trailing response larger than 8 KiB")
+    }
+
     fun close() {
         if (!closed) {
             closed = true

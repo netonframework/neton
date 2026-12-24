@@ -779,6 +779,10 @@ abstract interface neton.core.http/ControllerWireMetadata { // neton.core.http/C
     abstract fun wireMetadata(): neton.core.http/ControllerWire // neton.core.http/ControllerWireMetadata.wireMetadata|wireMetadata(){}[0]
 }
 
+abstract interface neton.core.http/ControllerWireSource { // neton.core.http/ControllerWireSource|null[0]
+    abstract fun sourceLocation(): kotlin/String // neton.core.http/ControllerWireSource.sourceLocation|sourceLocation(){}[0]
+}
+
 abstract interface neton.core.http/ControllerWireV2 : neton.core.http/ControllerWireMetadata { // neton.core.http/ControllerWireV2|null[0]
     abstract fun documentation(): neton.core.http/ControllerDocumentation // neton.core.http/ControllerWireV2.documentation|documentation(){}[0]
 }

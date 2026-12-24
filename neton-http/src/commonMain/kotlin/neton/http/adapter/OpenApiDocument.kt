@@ -65,7 +65,9 @@ internal fun renderOpenApiDocument(
         val endpoint = operation.endpoint
         val route = byEndpoint.getValue(endpoint).route
         val handler = listOfNotNull(route.controllerClass, route.methodName).joinToString(".")
+        val location = (route.handler as? neton.core.http.ControllerWireSource)?.sourceLocation()
         return "${endpoint.method} ${endpoint.pattern} $handler".trimEnd() +
+            (location?.let { " $it" } ?: "") +
             (route.routeGroup?.let { " [group=$it]" } ?: "")
     }
     for (operation in operations) {

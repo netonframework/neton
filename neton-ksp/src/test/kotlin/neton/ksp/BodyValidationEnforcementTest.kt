@@ -29,6 +29,21 @@ class BodyValidationEnforcementTest {
     // ---- 生成：每个约束 DTO 一个同包校验器 ----
 
     @Test
+    fun stringConstraintsDoNotImplyEquivalentJsonSchemaRules() {
+        val compiled = run(listOf(validationAnnotations, SourceFile.kotlin("Unicode.kt", """
+            package fixture
+            import neton.validation.annotations.*
+            data class Length(@Size(max = 1) val value: String)
+            data class Match(@Pattern(regex = "a+") val value: String)
+            data class Address(@Email val value: String)
+        """.trimIndent())), listOf(ValidationProcessorProvider()), metadata = true)
+        assertEquals(KotlinCompilation.ExitCode.OK, compiled.result.exitCode, compiled.result.messages)
+        assertEquals(3, compiled.generatedSource.lines().count { "override fun wireBounds()" in it && "= null" in it })
+        assertEquals(2, "🐦".length)
+        assertFalse(Regex("a+").matches("ba"))
+    }
+
+    @Test
     fun eachConstrainedDtoGetsAValidatorInItsOwnPackage() {
         val compiled = compile(
             """
@@ -189,6 +204,8 @@ class BodyValidationEnforcementTest {
         "RuntimeStubs.kt",
         """
         package neton.core.http
+        data class ControllerWireBound(val field: String, val minimum: Boolean, val value: Long)
+        interface ControllerWireBounds { fun wireBounds(): List<ControllerWireBound>? }
         data class ValidationError(val path: String, val message: String, val code: String? = null, val params: Map<String, Long>? = null) {
             companion object {
                 fun of(path: String, code: String, params: Map<String, Long>? = null) = ValidationError(path, code, code, params)
@@ -254,6 +271,7 @@ class BodyValidationEnforcementTest {
     private fun run(
         sources: List<SourceFile>,
         providers: List<com.google.devtools.ksp.processing.SymbolProcessorProvider>,
+        metadata: Boolean = false,
     ): Compiled {
         val compilation = KotlinCompilation().apply {
             this.sources = sources + validatorStub + runtimeStubs
@@ -261,6 +279,7 @@ class BodyValidationEnforcementTest {
             messageOutputStream = java.io.OutputStream.nullOutputStream()
             configureKsp {
                 symbolProcessorProviders += providers
+                if (metadata) processorOptions["neton.contractMetadata"] = "true"
                 // 路由生成代码引用 Native-only 运行时类型，只跑处理器
                 withCompilation = false
             }

@@ -86,18 +86,26 @@ internal fun controllerOpenApiOperation(
         mapOf("application/json" to openApiSuccessEnvelope(schema))
     }
     val overrides = docs?.responses.orEmpty()
-    val canReject = wire.requestBounds?.isNotEmpty() == true || wire.parameters.any {
+    val validates = wire.requestBounds?.isNotEmpty() == true || wire.parameters.any {
         (it.source == "QUERY" || it.source == "COOKIE" || (it.source == "PATH" && it.type != "kotlin.String")) && !it.nullable && !it.hasDefault
+    }
+    val rejectionCodes = buildList {
+        if (validates) add(neton.core.http.NetonErrorCode.INVALID_PARAMS)
+        if (wire.request != null) {
+            add(neton.core.http.NetonErrorCode.INVALID_PARAM_TYPE)
+            add(neton.core.http.NetonErrorCode.INVALID_JSON)
+        }
     }
     check(overrides.distinctBy { it.status }.size == overrides.size && overrides.all {
         it.description.isNotBlank() && (it.status == 200 ||
-            (it.status == 400 && canReject && it.bodyType == null && mounted.endpoint.method != HttpMethod.HEAD))
+            (it.status == 400 && rejectionCodes.isNotEmpty() && it.bodyType == null && mounted.endpoint.method != HttpMethod.HEAD))
     }) {
         "NETON_DOC_UNVERIFIED_RESPONSE: $operationId"
     }
     val responses = mutableMapOf(200 to OpenApiResponse(overrides.find { it.status == 200 }?.description ?: "OK", content))
-    overrides.find { it.status == 400 }?.let {
-        responses[400] = OpenApiResponse(it.description, mapOf("application/json" to validationEnvelope()))
+    if (rejectionCodes.isNotEmpty() && mounted.endpoint.method != HttpMethod.HEAD) {
+        val description = overrides.find { it.status == 400 }?.description ?: "Invalid request"
+        responses[400] = OpenApiResponse(description, mapOf("application/json" to validationEnvelope(rejectionCodes)))
     }
     return OpenApiOperation(mounted.endpoint, docs?.id?.takeIf(String::isNotBlank) ?: operationId, parameters,
         responses, request, security, docs)
@@ -129,7 +137,7 @@ private fun scalarValue(text: String, schema: JsonObject): JsonPrimitive = when 
 }
 
 /** The descriptor is only accepted after KSP has established a standard generated codec. */
-private fun controllerJsonSchema(
+internal fun controllerJsonSchema(
     descriptor: SerialDescriptor, output: Boolean, bounds: List<ControllerWireBound> = emptyList(),
     depth: Int = 0, fields: Map<String, WireFieldInfo> = emptyMap(),
     path: String = if (output) "response" else "request",
@@ -203,13 +211,17 @@ private fun controllerJsonSchema(
 }
 
 /** BufferedHttpDispatcher catches ValidationException and uses ApiEnvelope.error. */
-private fun validationEnvelope(): JsonObject = buildJsonObject {
+private fun validationEnvelope(codes: List<Int>): JsonObject = buildJsonObject {
     val string = scalarSchema("kotlin.String")
     put("type", "object")
     put("required", JsonArray(listOf("code", "message", "data").map(::JsonPrimitive)))
     put("additionalProperties", false)
     put("properties", buildJsonObject {
-        put("code", buildJsonObject { put("const", neton.core.http.NetonErrorCode.INVALID_PARAMS) })
+        put("code", buildJsonObject {
+            put("type", "integer")
+            if (codes.size == 1) put("const", codes.single())
+            else put("enum", JsonArray(codes.map(::JsonPrimitive)))
+        })
         put("message", string)
         put("data", buildJsonObject { put("type", "null") })
         put("errors", buildJsonObject {

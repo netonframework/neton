@@ -40,6 +40,11 @@ interface ControllerWireV2 : ControllerWireMetadata {
     fun documentation(): ControllerDocumentation
 }
 
+/** Optional diagnostic location for generated routes. Never part of the exported document. */
+interface ControllerWireSource {
+    fun sourceLocation(): String
+}
+
 data class ControllerDocumentation(
     val id: String,
     val summary: String,

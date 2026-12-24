@@ -17,6 +17,7 @@ class ControllerProcessor(
 
     private val moduleId: String? = options["neton.moduleId"]?.takeIf { it.isNotBlank() }
     private val contractMetadata = options["neton.contractMetadata"] == "true"
+    private var supportsWireSource = false
 
     // 注解的完全限定名称 - 不再直接依赖类
     private val controllerAnnotationName = "neton.core.annotations.Controller"
@@ -50,6 +51,9 @@ class ControllerProcessor(
         if (deferred.isEmpty() && controllers.isNotEmpty()) {
             moduleId?.let(moduleFragments::resetRoutes)
             operationOrigins.clear()
+            supportsWireSource = contractMetadata && resolver.getClassDeclarationByName(
+                resolver.getKSNameFromString("neton.core.http.ControllerWireSource")
+            ) != null
             generateInitializer(controllers)
         }
         return deferred
@@ -621,6 +625,8 @@ ${
             returnType, responseCodec, lockAnn != null || cacheableAnn != null || cachePutAnn != null || cacheEvictAnn != null)
             else null
         val responseBinding = if (wire != null && responseCodec != null) "netonResponseSerializer" else responseCodec
+        val source = if (wire != null && supportsWireSource && function.location is FileLocation)
+            sourceOrigin(function, "").trim() else null
 
         /**
          * 将控制器方法调用包装为 JsonContent（如果返回 @Serializable 类型）。
@@ -675,7 +681,8 @@ ${
             RouteDefinition(
                 pattern = ${kotlinString(fullPath)},
                 method = HttpMethod.$httpMethod,
-                handler = object : RouteHandler${if (wire != null) ", neton.core.http.ControllerWireV2" else ""} {
+                handler = object : RouteHandler${if (wire != null) ", neton.core.http.ControllerWireV2" else ""}${if (source != null) ", neton.core.http.ControllerWireSource" else ""} {
+                    ${source?.let { "override fun sourceLocation() = " + kotlinString(it) }.orEmpty()}
                     ${if (wire != null && responseCodec != null) "private val netonResponseSerializer get() = $responseCodec" else ""}
                     ${wire.orEmpty()}
                     override suspend fun invoke(context: HttpContext, args: HandlerArgs): Any? {

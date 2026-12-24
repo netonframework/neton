@@ -11,7 +11,7 @@ class NotFoundException(message: String? = null) :
     HttpException(NetonErrorCode.RESOURCE_NOT_FOUND, message ?: NetonErrorMessage.RESOURCE_NOT_FOUND)
 
 /**
- * Content-Type 不支持时抛出，适配器响应 415 Unsupported Media Type
+ * 不支持的 Content-Type 使用 INVALID_PARAM_TYPE，按统一错误码映射为 HTTP 400。
  */
 class UnsupportedMediaTypeException(message: String = NetonErrorMessage.UNSUPPORTED_MEDIA_TYPE) :
     HttpException(NetonErrorCode.INVALID_PARAM_TYPE, message)

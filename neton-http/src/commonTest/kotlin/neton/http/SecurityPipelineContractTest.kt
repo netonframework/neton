@@ -25,6 +25,8 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlinx.serialization.json.*
+import neton.http.adapter.*
 
 /**
  * 安全管道契约测试（v1.2）
@@ -480,6 +482,54 @@ class SecurityPipelineContractTest {
         authenticationContext = MockAuthenticationContext(),
         defaultAuthenticator = QueryKeyAuthenticator(challenge),
     )
+
+    @Test
+    fun exportedAlternativesAgreeWithTheAuthenticationChain() = runBlocking {
+        val auth = object : neton.core.interfaces.Authenticator {
+            override val name = "composite"
+            override suspend fun authenticate(context: RequestContext): Identity? {
+                val h = context.headers
+                return if (h["Authorization"] == "Bearer demo" ||
+                    (h["X-Key"] == "demo" && h["Cookie"] == "sid=demo")) MockIdentity("reader", emptySet()) else null
+            }
+        }
+        val config = SecurityConfiguration(isEnabled = true, authenticatorCount = 1, guardCount = 0,
+            authenticationContext = MockAuthenticationContext(), defaultAuthenticator = auth)
+        val schemes = mapOf(
+            "key" to buildJsonObject { put("type", "apiKey"); put("in", "header"); put("name", "X-Key") },
+            "session" to buildJsonObject { put("type", "apiKey"); put("in", "cookie"); put("name", "sid") },
+            "token" to buildJsonObject { put("type", "http"); put("scheme", "bearer") }
+        )
+        for (anonymous in listOf(false, true)) {
+            val item = route(requireAuth = !anonymous, allowAnonymous = anonymous)
+            val mounted = mountRoutes(listOf(item), emptySet(), emptyMap())
+            val op = OpenApiOperation(mounted.single().endpoint, "read", emptyList(),
+                mapOf(204 to OpenApiResponse("Empty")),
+                securityAlternatives = listOf(mapOf("key" to emptyList(), "session" to emptyList()), mapOf("token" to emptyList())))
+            val doc = renderOpenApiDocument("Access", "1", mounted, emptyMap(), listOf(op), emptyMap(), schemes)
+            val get = doc.getValue("paths").jsonObject.getValue("/test").jsonObject.getValue("get").jsonObject
+            assertTrue("parameters" !in get)
+            for (mask in 0..7) {
+                val credentials = schemes.keys.filterIndexed { i, _ -> (mask and (1 shl i)) != 0 }
+                val request = object : RequestContext by reqCtx("/test") {
+                    override val headers = buildMap {
+                        if ("key" in credentials) put("X-Key", "demo")
+                        if ("session" in credentials) put("Cookie", "sid=demo")
+                        if ("token" in credentials) put("Authorization", "Bearer demo")
+                    }
+                }
+                val expected = get.getValue("security").jsonArray.any { credentials.containsAll(it.jsonObject.keys) }
+                val accepted = try {
+                    runSecurityPreHandle(item, testCtx(), request, config)
+                    true
+                } catch (e: neton.core.http.HttpException) {
+                    assertEquals(neton.core.http.NetonErrorCode.AUTH_REQUIRED, e.code)
+                    false
+                }
+                assertEquals(expected, accepted, "anonymous=$anonymous credentials=$credentials")
+            }
+        }
+    }
 
     @Test
     fun authenticator_readsRawQuery() = runBlocking {

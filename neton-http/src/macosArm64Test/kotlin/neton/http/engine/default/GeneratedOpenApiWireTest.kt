@@ -19,6 +19,9 @@ import neton.http.adapter.OpenApiProfile
 import neton.http.adapter.assembleOpenApi
 import neton.http.adapter.assembleOpenApiRoutes
 import neton.http.adapter.contractRoutes
+import neton.http.adapter.controllerOpenApiOperation
+import neton.http.adapter.mountRoutes
+import neton.http.adapter.renderOpenApiDocument
 import neton.routing.getJson
 import fixture.billing.ReceiptView
 import neton.module.billing.generated.BillingModuleManifest
@@ -31,6 +34,23 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 
 class GeneratedOpenApiWireTest {
+    @Test fun generatedConflictReportsBothLocationsWithoutPublishingThem() {
+        val routes = contractRoutes(listOf(BillingModuleManifest)).filter { it.pattern == "/billing" }
+        val mounted = mountRoutes(routes, emptySet(), emptyMap())
+        assertEquals(2, mounted.size)
+        val operations = mounted.map { controllerOpenApiOperation(it, "collision") }
+        val message = kotlin.test.assertFails {
+            renderOpenApiDocument("Billing", "1", mounted, emptyMap(), operations, emptyMap())
+        }.message.orEmpty()
+        kotlin.test.assertContains(message, "NETON_OPENAPI_OPERATION_ID")
+        val sources = routes.map { (it.handler as neton.core.http.ControllerWireSource).sourceLocation() }
+        assertEquals(2, sources.distinct().size)
+        for (source in sources) {
+            kotlin.test.assertTrue(Regex("""\([^/\\]+\.kt:[1-9][0-9]*\)""").matches(source))
+            kotlin.test.assertContains(message, source)
+        }
+    }
+
     @Test
     fun generatedAndTypedGetShareContractAndResponse() = runBlocking {
         val profile = OpenApiProfile(ConfiguredRouteGroups(emptySet()), RouteGroupMounts(emptyMap()),
@@ -115,6 +135,10 @@ class GeneratedOpenApiWireTest {
         assertEquals(registered.map { it.method to it.pattern }.sortedBy { it.second },
             contractRoutes(listOf(buildOnly)).map { it.method to it.pattern }.sortedBy { it.second })
         val post = document.field("paths").field("/billing").field("post")
+        kotlin.test.assertFalse(document.toString().contains(".kt:"))
+        val rejected = post.field("responses").field("400").field("content").field("application/json")
+            .field("schema").field("properties").field("code")
+        assertEquals(Json.parseToJsonElement("[10100,10102,10105]"), rejected["enum"])
         val request = post.field("requestBody").field("content").field("application/json").field("schema")
         assertEquals(JsonPrimitive(1), request.field("properties").field("count")["minimum"])
         assertEquals(JsonPrimitive(Int.MAX_VALUE), request.field("properties").field("count")["maximum"])
@@ -162,6 +186,11 @@ class GeneratedOpenApiWireTest {
             }
             val client = RawClient(server.port)
             try {
+                client.send("POST /billing HTTP/1.1\r\nHost: localhost\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\n{}")
+                val media = client.readResponse()
+                assertEquals(400, media.status)
+                assertEquals("application/json", media.header("Content-Type")?.substringBefore(';'))
+                assertEquals(JsonPrimitive(10102), Json.parseToJsonElement(media.text).jsonObject["code"])
                 for ((body, count) in listOf(
                     "{}" to null, """{"count":null}""" to null, """{"count":0}""" to null,
                     """{"count":2147483648}""" to null, """{"count":1}""" to 1,
@@ -171,6 +200,11 @@ class GeneratedOpenApiWireTest {
                         "Content-Length: ${body.length}\r\n\r\n$body")
                     val received = client.readResponse()
                     assertEquals(if (count == null) 400 else 200, received.status, body)
+                    assertEquals("application/json", received.header("Content-Type")?.substringBefore(';'))
+                    if (count == null) {
+                        val code = if (body == """{"count":0}""") 10100 else 10105
+                        assertEquals(JsonPrimitive(code), Json.parseToJsonElement(received.text).jsonObject["code"], body)
+                    }
                     if (count != null) {
                         val data = Json.parseToJsonElement(received.text).jsonObject.field("data")
                         assertEquals(JsonPrimitive("new"), data["receipt_id"])
