@@ -40,3 +40,14 @@ class ReleaseGatesTest(unittest.TestCase):
             for job in REQUIRED:
                 with self.subTest(job=job, status=status), self.assertRaises(ValueError):
                     verify({**self.results, job: {"result": status}})
+
+    def test_macos_transport_still_gates_release(self):
+        workflow = Path(__file__).resolve().parents[2] / ".github/workflows/backend-ci.yml"
+        mac = workflow.read_text().split("\n  api-abi:\n", 1)[1].split("\n  ksp-incremental:", 1)[0]
+        self.assertIn("api-abi", REQUIRED)
+        for marker in ("runs-on: macos-26", "-Pbaseline.target=macosArm64", "verifyReleaseDependencyBaseline",
+                       ":neton-doc:macosArm64Test", ":neton-http:macosArm64Test", ":neton-websocket:macosArm64Test",
+                       "verify-integration-report.py neton-websocket/build/test-results/macosArm64Test websocket",
+                       "name: transport-stability-macosArm64-", "checkKotlinAbi"):
+            self.assertIn(marker, mac)
+        self.assertNotIn("continue-on-error", mac)
