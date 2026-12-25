@@ -109,4 +109,3 @@ providers.gradleProperty("neton.contractDir").orNull?.let { directory ->
     include(":downstream-contract:api")
     project(":downstream-contract:api").projectDir = file(directory).resolve("api")
 }
-include(":neton-koris")

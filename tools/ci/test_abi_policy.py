@@ -1,7 +1,7 @@
 import unittest
 import tempfile
 from pathlib import Path
-from verify_abi_policy import MODULES, native_targets, verify, verify_dump
+from verify_abi_policy import MODULES, NATIVE_TARGETS, verify, verify_dump
 
 
 class AbiPolicyTest(unittest.TestCase):
@@ -15,14 +15,6 @@ class AbiPolicyTest(unittest.TestCase):
     def test_missing_target_fails(self):
         with self.assertRaises(ValueError):
             verify_dump("neton-database", self.database().replace("linuxArm64, ", ""))
-
-    def test_koris_distinguishes_available_native_variants(self):
-        dump = self.database().replace("neton-database", "neton-koris")
-        verify_dump("neton-koris", dump.replace(", mingwX64", ""))
-        with self.assertRaises(ValueError):
-            verify_dump("neton-koris", dump)
-        with self.assertRaises(ValueError):
-            verify_dump("neton-koris", dump.replace("linuxX64, ", "").replace(", mingwX64", ""))
 
     def test_wrong_identity_fails(self):
         with self.assertRaises(ValueError):
@@ -50,7 +42,7 @@ class AbiPolicyTest(unittest.TestCase):
                     (folder / (module + ".api")).write_text("public class Processor")
                 else:
                     (folder / (module + ".klib.api")).write_text(
-                        "// Targets: [" + ", ".join(sorted(native_targets(module))) + "]\n"
+                        "// Targets: [" + ", ".join(sorted(NATIVE_TARGETS)) + "]\n"
                         + f"// Library unique name: <com.netonstream:{module}>\n")
             verify(root)
             for adapter in ("neton-http-hyper4k", "neton-http-ktor"):
