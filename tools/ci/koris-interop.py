@@ -3,6 +3,7 @@
 from contextlib import ExitStack
 import os
 import ipaddress
+import json
 import re
 import secrets
 from pathlib import Path
@@ -42,6 +43,7 @@ def check_client_boundary(server):
     for flag, reason in [
         ("--client-addr=0.0.0.0:0", b"loopback client address"),
         ("--enable-grpc-gateway=true", b"unexpected argument"),
+        ("--admin-addr=0.0.0.0:0", b"admin requires loopback"),
     ]:
         with tempfile.TemporaryDirectory() as work:
             check = subprocess.run([server, flag], cwd=work, timeout=10, capture_output=True)
@@ -49,9 +51,62 @@ def check_client_boundary(server):
                 raise RuntimeError(f"client boundary failed for {flag}")
 
 
+def verify_admin(server, directory, host, client, admin, password):
+    """Exercise the real diagnostic CLI and the private HTTP allowlist."""
+    import base64
+    import hashlib
+
+    def pin(name):
+        pem = subprocess.check_output(["openssl", "x509", "-in", name, "-pubkey", "-noout"], cwd=directory)
+        der = subprocess.check_output(["openssl", "pkey", "-pubin", "-outform", "DER"], input=pem)
+        return base64.b64encode(hashlib.sha256(der).digest()).decode()
+
+    def ctl(*args, cert="server.pem", token=None, ok=True):
+        env = dict(os.environ)
+        env.pop("KORIS_TOKEN", None)
+        if args[0] == "login":
+            env["KORIS_PASSWORD"] = password
+        if token:
+            env["KORIS_TOKEN"] = token
+        p = subprocess.run([server.with_name("korisctl"), "--addr", f"{host}:{client}",
+                            "--pin", pin(cert), *args], env=env, cwd=directory, timeout=12,
+                           capture_output=True, text=True)
+        if (p.returncode == 0) != ok:
+            raise RuntimeError(f"korisctl {args[0]} returned {p.returncode}: {p.stderr[:150]}")
+        return p.stdout.strip()
+
+    ctl("status", cert="other.pem", ok=False)
+    token = ctl("login", "root")
+    if not token:
+        raise RuntimeError("empty token")
+    http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def inspect(name, bearer, expected):
+        headers = {"Authorization": "Bearer " + bearer} if bearer else {}
+        req = urllib.request.Request(f"http://127.0.0.1:{admin}/v1/{name}", headers=headers)
+        try:
+            with http.open(req, timeout=5) as reply:
+                if expected != reply.status or "result" not in json.load(reply):
+                    raise RuntimeError("invalid inspection response")
+        except urllib.error.HTTPError as e:
+            if e.code != expected:
+                raise
+
+    inspect("status", None, 401)
+    inspect("members", "invalid", 403)
+    inspect("auth/disable", token, 404)
+    for name in ("status", "members", "leases"):
+        json.loads(ctl(name, token=token))
+        inspect(name, token, 200)
+    data = json.loads(ctl("get", "/neton/test/config/orders/current", token=token))
+    if base64.b64decode(data["kvs"][0]["value"]) != b"v3":
+        raise RuntimeError("incorrect CLI configuration pointer")
+    print("KORIS_ADMIN_OK")
+
+
 def run(server, test, directory):
     check_client_boundary(server)
-    client, peer, metrics = ports()
+    client, peer, metrics, admin = ports(4)
     url = f"http://127.0.0.1:{peer}"
     password = secrets.token_hex(20)
     host = str(ipaddress.ip_address(os.getenv("NETON_KORIS_TLS_HOST", "127.0.0.1")))
@@ -70,6 +125,7 @@ def run(server, test, directory):
         ]
         if phase == "tls":
             args[4] = f"{host}:{client}"
+            args += ["--admin-addr", f"127.0.0.1:{admin}"]
             args += ["--cert-file", "server.pem", "--key-file", "server.key"]
         with tempfile.TemporaryFile() as log:
             try:
@@ -82,6 +138,7 @@ def run(server, test, directory):
                         env.pop("NETON_KORIS_MODE", None)
                         env["NETON_KORIS_TEST_PASSWORD"] = password
                         if phase == "tls":
+                            verify_admin(server, directory, host, client, admin, password)
                             env.update(NETON_KORIS_MODE="tls", NETON_KORIS_HOST=host,
                                        NETON_KORIS_CA=Path(directory, "server.pem").read_text(),
                                        NETON_KORIS_WRONG_CA=Path(directory, "other.pem").read_text())
@@ -94,6 +151,8 @@ def run(server, test, directory):
                         marker = b"KORIS_RESTART_OK" if restart else b"KORIS_LIVE_OK"
                         if phase == "tls":
                             marker = b"KORIS_TLS_OK"
+                        if phase == "live" and b"KORIS_SESSION_PUSH_OK" not in run_test.stdout.splitlines():
+                            raise RuntimeError("missing session/push contract")
                         if marker not in run_test.stdout.splitlines():
                             raise RuntimeError("Native interop contract did not execute")
                     finally:
@@ -160,8 +219,29 @@ def cluster(server, test, directory):
         old = elect()
         invoke(old, "create")
         victim = processes[old]
-        victim.kill()
-        victim.wait()
+        marker = Path(directory, "bound.log")
+        with marker.open("w") as output:
+            env = dict(os.environ, NETON_KORIS_PORT=str(reserved[old]),
+                       NETON_KORIS_DISPOSABLE="1", NETON_KORIS_MODE="hold")
+            holder = subprocess.Popen([test], cwd=directory, env=env, stdout=output, stderr=subprocess.STDOUT)
+            try:
+                until = time.monotonic() + 15
+                while "KORIS_BOUND" not in marker.read_text():
+                    if holder.poll() is not None or time.monotonic() >= until:
+                        raise RuntimeError(marker.read_text()[-1200:])
+                    time.sleep(.1)
+                def query(*args):
+                    cmd = [server.with_name("korisctl"), "--addr", f"127.0.0.1:{reserved[old]}", *args]
+                    return json.loads(subprocess.check_output(cmd, cwd=directory, timeout=8))
+
+                key = query("get", "/neton/cluster/services/failover/old")["kvs"][0]
+                if int(query("ttl", str(key["lease"]))["TTL"]) <= 0:
+                    raise RuntimeError("missing active session TTL")
+                victim.kill()
+                victim.wait()
+            finally:
+                holder.kill()
+                holder.wait()
         del processes[old]
         invoke(elect(), "update")
         start(old, True)

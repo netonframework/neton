@@ -17,7 +17,7 @@ class KorisTest {
             withTimeout(25000) { exercise(mode, port) }
             return@runBlocking
         }
-        withTimeout(30000) {
+        withTimeout(45000) {
             withKoris("test", port) { writer ->
                 withKoris("test", port) read@{ reader ->
                     val source = reader.config("orders")
@@ -53,7 +53,7 @@ class KorisTest {
                     writer.call("kv.compaction", buildJsonObject { put("revision", (rev + 1).toString()) })
                     val compacted = reader.call("watch", watchBody(rev))
                     assertTrue(compacted.getValue("canceled").jsonPrimitive.boolean)
-                    withKoris("test", port) { watch -> runtime(writer, reader, watch) }
+                    runtime(writer, reader, reader)
                     val addresses = reader.addresses("orders")
                     withKoris("other", port) { other ->
                         assertFails { other.config("orders").currentRelease() }
@@ -81,6 +81,7 @@ class KorisTest {
                     writer.register("orders", "two", "127.0.0.2", 2)
                     assertEquals(1, addresses.resolve().size)
                     withTimeout(12000) { while (addresses.resolve().isNotEmpty()) delay(150) }
+                    verifySessions(reader, port)
                     println("KORIS_LIVE_OK")
                 }
             }
@@ -192,7 +193,24 @@ private suspend fun exercise(mode: String, port: Int) {
         println("KORIS_NODE $id $leader")
         when (mode) {
             "status" -> return@withKoris
+            "hold" -> {
+                client.registerSession("failover", "old", "127.0.0.7", 6)
+                assertEquals(1, client.addresses("failover").resolve().size)
+                println("KORIS_BOUND")
+                delay(30000)
+            }
             "create", "update" -> {
+                if (mode == "update") {
+                    client.registerSession("failover", "new", "127.0.0.8", 6)
+                    delay(8500)
+                    withTimeout(12000) {
+                        while (client.addresses("failover").resolve().size != 1) delay(200)
+                    }
+                    val remaining = client.call("kv.range", buildJsonObject {
+                        put("key", "/neton/cluster/services/failover/new".encoded())
+                    })
+                    assertEquals(1, remaining.getValue("kvs").jsonArray.size)
+                }
                 assertEquals(id, leader)
                 val next = if (mode == "create") "a" else "b"
                 assertTrue(client.publish("catalog", if (mode == "create") null else "a",
@@ -210,4 +228,92 @@ private suspend fun exercise(mode: String, port: Int) {
         }
         println("KORIS_CLUSTER_OK")
     }
+}
+
+private suspend fun verifySessions(observer: KorisClient, port: Int) {
+    val addresses = observer.addresses("session")
+    val first = withKoris("test", port) { client ->
+        val session = client.registerSession("session", "a", "127.0.0.7", 4)
+        assertEquals(6, assertFailsWith<KorisException> {
+            client.registerSession("session", "b", "127.0.0.8", 4)
+        }.code)
+        assertEquals(9, assertFailsWith<KorisException> { observer.resumeSession(session) }.code)
+        val key = "/neton/test/config/session/current".encoded()
+        val header = client.call("kv.range", buildJsonObject { put("key", key) }).getValue("header").jsonObject
+        val start = header.getValue("revision").jsonPrimitive.long + 1
+        client.connection.feed { _, id, events ->
+            fun request(window: Int) = buildJsonObject {
+                put("id", id)
+                put("key", key)
+                put("start_revision", start)
+                put("coalesce_ms", window)
+            }
+            client.call("watch.subscribe", request(500))
+            assertEquals(6, assertFailsWith<KorisException> { client.call("watch.subscribe", request(0)) }.code)
+            delay(5200)
+            assertEquals(1, addresses.resolve().size)
+            repeat(3) { i ->
+                assertTrue(client.publish("session", if (i == 0) null else "r$i", "r${i+1}", mapOf("a" to "b")))
+            }
+            val hint = withTimeout(3000) { events.receive() }
+            assertTrue(hint.getValue("refresh").jsonPrimitive.boolean)
+            assertEquals(3, hint.getValue("batches").jsonPrimitive.int)
+            assertEquals("r3", client.config("session").currentRelease())
+            client.call("watch.cancel", buildJsonObject { put("id", id) })
+        }
+        client.connection.feed(capacity = 8) { socket, id, events ->
+            client.call("watch.subscribe", buildJsonObject {
+                put("id", id)
+                put("key", key)
+                put("start_revision", start)
+            }, socket)
+            val releases = withTimeout(4000) {
+                buildList {
+                    while (size < 3) {
+                        val batch = events.receive().getValue("events").jsonArray
+                        for (item in batch) add(item.jsonObject.getValue("kv").jsonObject.getValue("value").jsonPrimitive.content)
+                    }
+                }
+            }
+            assertEquals(listOf("r1", "r2", "r3").map { it.encoded() }, releases)
+            client.call("watch.cancel", buildJsonObject { put("id", id) }, socket)
+        }
+        client.connection.feed(capacity = 1) { socket, id, events ->
+            client.call("watch.subscribe", buildJsonObject {
+                put("id", id)
+                put("key", key)
+                put("start_revision", start)
+            }, socket)
+            repeat(3) { i ->
+                assertTrue(client.publish("session", "r${i + 3}", "r${i + 4}", mapOf("a" to "b")))
+                delay(100)
+            }
+            val files = mapOf("large.conf" to "x".repeat(192 * 1024))
+            assertTrue(client.publish("large", null, "v1", files))
+            delay(4600)
+            assertEquals(1, addresses.resolve().size)
+            events.receive()
+            assertEquals(8, assertFailsWith<KorisException> { withTimeout(3000) { events.receive() } }.code)
+            client.call("watch.cancel", buildJsonObject { put("id", id) }, socket)
+        }
+        session
+    }
+    delay(300)
+    assertEquals(1, addresses.resolve().size)
+    val second = withKoris("test", port) { client ->
+        val resumed = client.resumeSession(first)
+        assertEquals(first.leaseId, resumed.leaseId)
+        assertNotEquals(first.proof, resumed.proof)
+        resumed
+    }
+    delay(300)
+    assertEquals(9, assertFailsWith<KorisException> { observer.resumeSession(first) }.code)
+    withTimeout(10000) { while (addresses.resolve().isNotEmpty()) delay(100) }
+    assertEquals(9, assertFailsWith<KorisException> { observer.resumeSession(second) }.code)
+    repeat(2) {
+        val active = observer.registerSession("session", "a", "127.0.0.7", 4)
+        observer.revoke(active.leaseId)
+        assertTrue(addresses.resolve().isEmpty())
+    }
+    println("KORIS_SESSION_PUSH_OK")
 }

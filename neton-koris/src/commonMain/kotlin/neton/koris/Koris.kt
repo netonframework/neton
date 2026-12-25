@@ -1,6 +1,8 @@
 package neton.koris
 
 import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.sync.Mutex
@@ -98,53 +100,104 @@ internal class Link(private val scope: CoroutineScope, private val transport: Cl
     private val lock = Mutex()
     private var current: Connection? = null
     private var closed = false
+    private var sequence = 0L
+    private val feeds = mutableMapOf<Long, Pair<Connection, Channel<JsonObject>>>()
 
-    suspend fun request(bytes: ByteArray): ByteArray {
-        val connection = lock.withLock {
-            check(!closed)
-            current ?: withContext(scope.coroutineContext.minusKey(Job)) {
-                withTimeoutOrNull(5000) {
-                    Transport.connect(scope, transport).also { current = it }
-                } ?: throw KorisException(4)
-            }
+    suspend fun open(): Connection = lock.withLock {
+        check(!closed)
+        current ?: withContext(scope.coroutineContext.minusKey(Job)) {
+            withTimeoutOrNull(5000) {
+                val socket = Transport.connect(scope, transport)
+                socket.onRequest { payload, kind ->
+                    if (kind == 3 && payload.contentEquals("ping".encodeToByteArray())) "pong".encodeToByteArray()
+                    else byteArrayOf()
+                }
+                socket.launch {
+                    try {
+                        socket.events().collect { message ->
+                            if (message.bizType != 2) return@collect
+                            val event = Json.parseToJsonElement(message.payload.decodeToString()).jsonObject
+                            val id = event.getValue("id").jsonPrimitive.long
+                            lock.withLock {
+                                val (owner, events) = feeds[id] ?: return@withLock
+                                if (owner === socket) {
+                                    if (event["error"] != null) {
+                                        events.close(KorisException(event.getValue("error").jsonObject.getValue("code").jsonPrimitive.int))
+                                    } else if (events.trySend(event.getValue("result").jsonObject).isFailure) {
+                                        events.close(KorisException(8))
+                                    }
+                                }
+                            }
+                        }
+                    } finally {
+                        withContext(NonCancellable) {
+                            lock.withLock {
+                                if (socket === current) current = null
+                                feeds.values.filter { it.first === socket }.forEach { it.second.close(KorisException(14)) }
+                            }
+                        }
+                    }
+                }
+                current = socket
+                socket
+            } ?: throw KorisException(4)
         }
+    }
+
+    suspend fun request(bytes: ByteArray, socket: Connection): ByteArray {
         try {
-            return connection.request(bytes, bizType = 1, timeoutMillis = 6000)
+            return socket.request(bytes, bizType = 1, timeoutMillis = 6000)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
             withContext(NonCancellable) {
-                lock.withLock {
-                    if (connection === current) {
-                        current = null
-                        connection.close()
-                    }
-                }
+                lock.withLock { if (socket === current) current = null }
+                socket.close()
             }
             throw failure
         }
     }
 
-    suspend fun close() = lock.withLock {
-        closed = true
-        current?.close()
-        current = null
+    suspend fun <T> feed(capacity: Int = Channel.CONFLATED, block: suspend (Connection, Long, Channel<JsonObject>) -> T): T {
+        val socket = open()
+        // Refresh hints conflate. History collectors must supply a bounded FIFO capacity.
+        val events = Channel<JsonObject>(capacity)
+        val id = lock.withLock {
+            check(current === socket)
+            (++sequence).also { feeds[it] = socket to events }
+        }
+        return try {
+            block(socket, id, events)
+        } finally {
+            withContext(NonCancellable) { lock.withLock { feeds.remove(id) }; events.cancel() }
+        }
+    }
+
+    suspend fun close() {
+        val socket = lock.withLock {
+            closed = true
+            current.also { current = null }
+        }
+        socket?.close()
     }
 }
 
+/** Opaque, single-use resume capability. Never log or persist it. */
+class KorisSession internal constructor(val leaseId: Long, internal val proof: String)
+
 class KorisClient internal constructor(
-    private val connection: Link,
+    internal val connection: Link,
     private val root: String,
     private val token: String?,
 ) {
-    internal suspend fun call(op: String, body: JsonObject): JsonObject {
+    internal suspend fun call(op: String, body: JsonObject, socket: Connection? = null): JsonObject {
         val bytes = buildJsonObject {
             put("op", op)
             put("body", body)
             token?.let { put("token", it) }
         }.toString().encodeToByteArray()
         require(bytes.size <= 1048576)
-        val reply = connection.request(bytes)
+        val reply = connection.request(bytes, socket ?: connection.open())
         val envelope = Json.parseToJsonElement(reply.decodeToString(throwOnInvalidSequence = true)).jsonObject
         envelope["error"]?.let { throw KorisException(it.jsonObject.getValue("code").jsonPrimitive.int) }
         return envelope.getValue("result").jsonObject
@@ -234,25 +287,62 @@ class KorisClient internal constructor(
         }
     }
 
-    /** Collect on a dedicated connection. Hints only, always read the authoritative release. */
+    /** Open one session lease on this connection. A disconnect leaves a short claim window. */
+    suspend fun registerSession(service: String, instance: String, ip: String, graceSeconds: Int = 15): KorisSession {
+        require(graceSeconds in 3..120 && IpAddress.parse(ip) != null)
+        val key = "$root/services/${segment(service)}/${segment(instance)}"
+        val socket = connection.open()
+        val lease = sessionLease(call("session.grant", buildJsonObject { put("grace_seconds", graceSeconds) }, socket))
+        try {
+            call("kv.put", buildJsonObject {
+                put("key", key.encoded())
+                put("value", ip.encoded())
+                put("lease", lease.leaseId.toString())
+            }, socket)
+        } catch (failure: Throwable) {
+            withContext(NonCancellable) { socket.close() }
+            throw failure
+        }
+        return lease
+    }
+
+    private fun sessionLease(result: JsonObject) =
+        KorisSession(result.getValue("ID").jsonPrimitive.long, result.getValue("resume").jsonPrimitive.content)
+
+    /** Claim a disconnected session on its original server. Discard the old handle on success. */
+    suspend fun resumeSession(previous: KorisSession): KorisSession =
+        sessionLease(call("session.resume", buildJsonObject {
+            put("ID", previous.leaseId.toString())
+            put("resume", previous.proof)
+        }))
+
+    /** A fresh snapshot is required initially, on changes and after any history gap. */
     fun changes(service: String): Flow<Unit> = flow {
         val key = "$root/config/${segment(service)}/current".encoded()
         while (currentCoroutineContext().isActive) {
             val snapshot = call("kv.range", buildJsonObject { put("key", key) })
             val revision = snapshot.getValue("header").jsonObject.getValue("revision").jsonPrimitive.long
-            emit(Unit)
-            while (true) {
+            connection.feed { socket, id, events ->
                 try {
-                    // A compacted cursor also wakes the collector for a new authoritative snapshot.
-                    call("watch", buildJsonObject {
-                        putJsonObject("create_request") {
-                            put("key", key)
-                            put("start_revision", (revision + 1).toString())
+                    call("watch.subscribe", buildJsonObject {
+                        put("id", id)
+                        put("key", key)
+                        put("start_revision", revision + 1)
+                        put("coalesce_ms", 25)
+                    }, socket)
+                    emit(Unit)
+                    for (event in events) {
+                        if (event["canceled"]?.jsonPrimitive?.boolean == true) break
+                        emit(Unit)
+                    }
+                } finally {
+                    withContext(NonCancellable) {
+                        try {
+                            call("watch.cancel", buildJsonObject { put("id", id) }, socket)
+                        } catch (_: Exception) {
+                            // Disconnect also discards all server-side watches.
                         }
-                    })
-                    break
-                } catch (failure: KorisException) {
-                    if (failure.code != 4) throw failure
+                    }
                 }
             }
         }
