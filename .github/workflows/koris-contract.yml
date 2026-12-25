@@ -20,7 +20,7 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           repository: zoujiaqing/retcd
-          ref: 45fcf6debd18e4ea463060aac451780953a206b8
+          ref: 43db9dc697f17fdac452f8f8858d797bda883574
           path: build/koris
           persist-credentials: false
       - uses: actions/setup-java@v6.3.0

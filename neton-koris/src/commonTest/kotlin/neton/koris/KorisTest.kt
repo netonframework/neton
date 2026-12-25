@@ -14,6 +14,7 @@ class KorisTest {
         if (getEnv("NETON_KORIS_DISPOSABLE") != "1") return@runBlocking
         val port = getEnv("NETON_KORIS_PORT")?.toInt() ?: return@runBlocking
         getEnv("NETON_KORIS_MODE")?.let { mode ->
+            if (mode == "soak") { soak(port); return@runBlocking }
             withTimeout(25000) { exercise(mode, port) }
             return@runBlocking
         }
@@ -182,6 +183,22 @@ private suspend fun exercise(mode: String, port: Int) {
             assertEquals("v3", source.currentRelease())
             assertTrue(client.publish("orders", "v3", "v4", mapOf("orders.conf" to "limit = 18")))
             assertEquals("v4", source.currentRelease())
+            val handle = client.registerPortableSession("portable", "tls", "127.0.0.1", 9)
+            withKorisTls("other", host, port, roots, token) { other ->
+                assertEquals(9, assertFailsWith<KorisException> { other.resumeSession(handle) }.code)
+            }
+            withKorisTls("test", host, port, roots, login(roots)) { other ->
+                assertEquals(9, assertFailsWith<KorisException> { other.resumeSession(handle) }.code)
+            }
+            withKorisTls("test", host, port, roots, token) { successor ->
+                val moved = successor.resumeSession(handle)
+                assertEquals(handle.leaseId, moved.leaseId)
+                delay(4100)
+                assertEquals(1, successor.addresses("portable").resolve().size)
+                successor.revoke(moved.leaseId)
+                assertTrue(successor.addresses("portable").resolve().isEmpty())
+                assertEquals(9, assertFailsWith<KorisException> { successor.resumeSession(moved) }.code)
+            }
         }
         println("KORIS_TLS_OK")
         return
@@ -196,8 +213,50 @@ private suspend fun exercise(mode: String, port: Int) {
             "hold" -> {
                 client.registerSession("failover", "old", "127.0.0.7", 6)
                 assertEquals(1, client.addresses("failover").resolve().size)
-                println("KORIS_BOUND")
-                delay(30000)
+                withKoris("cluster", port) { owner ->
+                    val handle = owner.registerPortableSession("portable", "old", "127.0.0.9", 12)
+                    println("KORIS_BOUND")
+                    val peers = requireNotNull(getEnv("KORIS_PEERS")).split(",").map { it.toInt() }
+                    val target = withTimeout(10000) {
+                        var leaderPort: Int? = null
+                        while (leaderPort == null) {
+                            for (peer in peers) {
+                                val elected = withKoris("cluster", peer) { probe ->
+                                    val info = probe.call("maintenance.status", buildJsonObject {})
+                                    info.getValue("header").jsonObject.getValue("member_id") == info["leader"]
+                                }
+                                if (elected) { leaderPort = peer; break }
+                            }
+                            if (leaderPort == null) delay(150)
+                        }
+                        leaderPort
+                    }
+                    withKoris("cluster", target) { one ->
+                        withKoris("cluster", target) { two ->
+                            val attempts = coroutineScope {
+                                listOf(one, two).map { candidate ->
+                                    async {
+                                        try {
+                                            candidate.resumeSession(handle)
+                                        } catch (e: KorisException) {
+                                            assertEquals(9, e.code)
+                                            null
+                                        }
+                                    }
+                                }.awaitAll()
+                            }
+                            assertEquals(handle.leaseId, attempts.filterNotNull().single().leaseId)
+                            val winner = if (attempts.first() != null) one else two
+                            assertEquals(1, winner.addresses("portable").resolve().size)
+                            delay(5000)
+                            val ttl = winner.call("lease.timetolive", buildJsonObject { put("ID", handle.leaseId.toString()) })
+                            assertTrue(ttl.getValue("TTL").jsonPrimitive.long >= 8)
+                            winner.revoke(handle.leaseId)
+                            assertTrue(winner.addresses("portable").resolve().isEmpty())
+                            println("KORIS_TRANSFER_OK")
+                        }
+                    }
+                }
             }
             "create", "update" -> {
                 if (mode == "update") {
@@ -316,4 +375,65 @@ private suspend fun verifySessions(observer: KorisClient, port: Int) {
         assertTrue(addresses.resolve().isEmpty())
     }
     println("KORIS_SESSION_PUSH_OK")
+}
+
+private suspend fun soak(port: Int) = coroutineScope {
+    val workers = (getEnv("KORIS_WORKERS") ?: "1").toInt()
+    require(workers in 1..32)
+    val counts = (1..workers).map { n -> async { soakClient(port, "soak$n") } }.awaitAll()
+    println("KORIS_SOAK_OK workers=$workers batches=${counts.sum()}")
+}
+
+private suspend fun soakClient(port: Int, namespace: String): Int {
+    val seconds = requireNotNull(getEnv("KORIS_SECONDS")).toInt()
+    val start = kotlin.time.TimeSource.Monotonic.markNow()
+    val key = "/neton/$namespace/stream".encoded()
+    var batches = 0
+    var rounds = 0
+    var handle: KorisSession? = null
+    do {
+        withKoris(namespace, port) { client ->
+            val previous = handle
+            handle = if (previous == null) client.registerPortableSession("orders", "a", "127.0.0.1", 8)
+                else client.resumeSession(previous)
+            if (previous != null) {
+                assertEquals(previous.leaseId, handle!!.leaseId)
+                withKoris(namespace, port) { stale ->
+                    assertEquals(9, assertFailsWith<KorisException> { stale.resumeSession(previous) }.code)
+                }
+            }
+            repeat(10) {
+                client.connection.feed { socket, id, events ->
+                    val rev = client.call("kv.range", buildJsonObject { put("key", key) }, socket)
+                        .getValue("header").jsonObject.getValue("revision").jsonPrimitive.long
+                    client.call("watch.subscribe", buildJsonObject {
+                        put("id", id)
+                        put("key", key)
+                        put("start_revision", rev + 1)
+                        put("coalesce_ms", 10)
+                    }, socket)
+                    repeat(10) {
+                        client.call("kv.put", buildJsonObject {
+                            put("key", key)
+                            put("value", batches.toString().encoded())
+                        }, socket)
+                        assertTrue(withTimeout(3000) { events.receive() }.getValue("refresh").jsonPrimitive.boolean)
+                        batches++
+                        delay(80)
+                    }
+                    client.call("watch.cancel", buildJsonObject { put("id", id) }, socket)
+                    assertEquals(1, client.addresses("orders").resolve().size)
+                }
+            }
+            rounds++
+            if (rounds % 30 == 0) println("KORIS_PROGRESS $namespace rounds=$rounds batches=$batches")
+        }
+    } while (start.elapsedNow().inWholeSeconds < seconds)
+    withKoris(namespace, port) { client ->
+        client.revoke(handle!!.leaseId)
+        assertTrue(client.addresses("orders").resolve().isEmpty())
+        assertEquals(9, assertFailsWith<KorisException> { client.resumeSession(handle!!) }.code)
+    }
+    println("KORIS_WORKER_OK $namespace rounds=$rounds batches=$batches elapsed=${start.elapsedNow()}")
+    return batches
 }

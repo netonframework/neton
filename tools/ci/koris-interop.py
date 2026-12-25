@@ -222,7 +222,8 @@ def cluster(server, test, directory):
         marker = Path(directory, "bound.log")
         with marker.open("w") as output:
             env = dict(os.environ, NETON_KORIS_PORT=str(reserved[old]),
-                       NETON_KORIS_DISPOSABLE="1", NETON_KORIS_MODE="hold")
+                       NETON_KORIS_DISPOSABLE="1", NETON_KORIS_MODE="hold",
+                       KORIS_PEERS=",".join(str(reserved[i]) for i in nodes if i != old))
             holder = subprocess.Popen([test], cwd=directory, env=env, stdout=output, stderr=subprocess.STDOUT)
             try:
                 until = time.monotonic() + 15
@@ -239,8 +240,12 @@ def cluster(server, test, directory):
                     raise RuntimeError("missing active session TTL")
                 victim.kill()
                 victim.wait()
+                if holder.wait(timeout=27) or "KORIS_TRANSFER_OK" not in marker.read_text():
+                    raise RuntimeError(marker.read_text()[:1400])
+                print("KORIS_TRANSFER_OK")
             finally:
-                holder.kill()
+                if holder.poll() is None:
+                    holder.kill()
                 holder.wait()
         del processes[old]
         invoke(elect(), "update")
@@ -273,7 +278,57 @@ def cluster(server, test, directory):
                 process.wait()
 
 
+def soak(server, test, directory, seconds):
+    if seconds < 1:
+        raise ValueError("positive --soak duration required")
+    client, peer, metrics = ports()
+    url = f"http://127.0.0.1:{peer}"
+    args = [server, "--data-dir", directory + "/db", "--client-addr", f"127.0.0.1:{client}",
+            "--listen-metrics-url", f"127.0.0.1:{metrics}", "--listen-peer-urls", url,
+            "--initial-advertise-peer-urls", url, "--initial-cluster", f"default={url}"]
+    env = dict(os.environ, NETON_KORIS_PORT=str(client), NETON_KORIS_DISPOSABLE="1",
+               NETON_KORIS_MODE="soak", KORIS_SECONDS=str(seconds))
+    with tempfile.TemporaryFile() as log, subprocess.Popen(args, cwd=directory, stdout=log,
+                                                          stderr=subprocess.STDOUT) as node:
+        try:
+            ready(node, metrics)
+            start = time.monotonic()
+            with tempfile.TemporaryFile() as out, subprocess.Popen([test], cwd=directory, env=env,
+                    stdout=out, stderr=subprocess.STDOUT) as child:
+                try:
+                    while child.poll() is None:
+                        elapsed = int(time.monotonic() - start)
+                        if elapsed > seconds + 120 or node.poll() is not None:
+                            raise RuntimeError("soak timeout or server stopped")
+                        rss = subprocess.check_output(["ps", "-o", "rss=", "-p", str(node.pid)], text=True)
+                        print(f"elapsed={elapsed} server_rss_KiB={rss.strip()}", flush=True)
+                        try:
+                            child.wait(timeout=15)
+                        except subprocess.TimeoutExpired:
+                            pass
+                    out.seek(0)
+                    result = out.read().decode(errors="replace")
+                    print(result[-1600:])
+                    if child.returncode or "KORIS_SOAK_OK" not in result:
+                        raise RuntimeError("soak failed")
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+        finally:
+            node.terminate()
+            try:
+                node.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                node.kill()
+                raise
+        if node.returncode:
+            raise RuntimeError("unclean shutdown")
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as work:
+        if len(sys.argv) == 5 and sys.argv[3] == "--soak":
+            soak(*(Path(arg).resolve(strict=True) for arg in sys.argv[1:3]), work, int(sys.argv[4]))
+            sys.exit(0)
         run(*(Path(arg).resolve(strict=True) for arg in sys.argv[1:]), work)
         cluster(*(Path(arg).resolve(strict=True) for arg in sys.argv[1:]), work)

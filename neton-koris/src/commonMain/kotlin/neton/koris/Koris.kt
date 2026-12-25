@@ -183,7 +183,7 @@ internal class Link(private val scope: CoroutineScope, private val transport: Cl
 }
 
 /** Opaque, single-use resume capability. Never log or persist it. */
-class KorisSession internal constructor(val leaseId: Long, internal val proof: String)
+class KorisSession internal constructor(val leaseId: Long, internal val proof: String, internal val portableGrace: Int? = null)
 
 class KorisClient internal constructor(
     internal val connection: Link,
@@ -289,10 +289,21 @@ class KorisClient internal constructor(
 
     /** Open one session lease on this connection. A disconnect leaves a short claim window. */
     suspend fun registerSession(service: String, instance: String, ip: String, graceSeconds: Int = 15): KorisSession {
+        return bind(service, instance, ip, graceSeconds, false)
+    }
+
+    /** Opt in to Raft-backed transfer. Requires access to /koris/v1/sessions/{namespace}/. */
+    suspend fun registerPortableSession(service: String, instance: String, ip: String, graceSeconds: Int = 15): KorisSession =
+        bind(service, instance, ip, graceSeconds, true)
+
+    private suspend fun bind(service: String, instance: String, ip: String, graceSeconds: Int, portable: Boolean): KorisSession {
         require(graceSeconds in 3..120 && IpAddress.parse(ip) != null)
         val key = "$root/services/${segment(service)}/${segment(instance)}"
         val socket = connection.open()
-        val lease = sessionLease(call("session.grant", buildJsonObject { put("grace_seconds", graceSeconds) }, socket))
+        val lease = sessionLease(call(if (portable) "session.portable.grant" else "session.grant", buildJsonObject {
+            put("grace_seconds", graceSeconds)
+            if (portable) put("namespace", root.substringAfterLast('/'))
+        }, socket), portable)
         try {
             call("kv.put", buildJsonObject {
                 put("key", key.encoded())
@@ -306,15 +317,20 @@ class KorisClient internal constructor(
         return lease
     }
 
-    private fun sessionLease(result: JsonObject) =
-        KorisSession(result.getValue("ID").jsonPrimitive.long, result.getValue("resume").jsonPrimitive.content)
+    private fun sessionLease(result: JsonObject, portable: Boolean) =
+        KorisSession(result.getValue("ID").jsonPrimitive.long, result.getValue("resume").jsonPrimitive.content,
+            if (portable) result.getValue("TTL").jsonPrimitive.int else null)
 
-    /** Claim a disconnected session on its original server. Discard the old handle on success. */
+    /** Claim locally or transfer a portable lease to another node. Discard the old handle on success. */
     suspend fun resumeSession(previous: KorisSession): KorisSession =
-        sessionLease(call("session.resume", buildJsonObject {
+        sessionLease(call(if (previous.portableGrace != null) "session.portable.resume" else "session.resume", buildJsonObject {
+            previous.portableGrace?.let {
+                put("namespace", root.substringAfterLast('/'))
+                put("grace_seconds", it)
+            }
             put("ID", previous.leaseId.toString())
             put("resume", previous.proof)
-        }))
+        }), previous.portableGrace != null)
 
     /** A fresh snapshot is required initially, on changes and after any history gap. */
     fun changes(service: String): Flow<Unit> = flow {
