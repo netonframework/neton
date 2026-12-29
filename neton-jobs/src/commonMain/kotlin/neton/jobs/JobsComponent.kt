@@ -15,6 +15,7 @@ object JobsComponent : NetonComponent<JobsConfig> {
         val globalEnabled: Boolean,
         val items: List<Map<String, Any?>>,
         val shutdownTimeout: kotlin.time.Duration,
+        val successLogEvery: Int,
     )
 
     override fun defaultConfig(): JobsConfig = JobsConfig()
@@ -31,7 +32,8 @@ object JobsComponent : NetonComponent<JobsConfig> {
         val registry = MutableJobRegistry(initial)
         ctx.bind(MutableJobRegistry::class, registry)
         ctx.bind(JobRegistry::class, registry)
-        ctx.bind(RuntimePlan::class, RuntimePlan(globalEnabled, items, config.shutdownTimeout))
+        require(config.successLogEvery > 0) { "successLogEvery must be positive" }
+        ctx.bind(RuntimePlan::class, RuntimePlan(globalEnabled, items, config.shutdownTimeout, config.successLogEvery))
         config.listener?.let { ctx.bind(JobExecutionListener::class, it) }
 
         logger?.info("job.registry.open", mapOf("initial" to initial.size))
@@ -60,7 +62,8 @@ object JobsComponent : NetonComponent<JobsConfig> {
             definitions = definitions,
             globalEnabled = plan.globalEnabled,
             shutdownTimeout = plan.shutdownTimeout,
-            ctx = ctx
+            ctx = ctx,
+            successLogEvery = plan.successLogEvery
         )
         ctx.bind(JobScheduler::class, scheduler)
 

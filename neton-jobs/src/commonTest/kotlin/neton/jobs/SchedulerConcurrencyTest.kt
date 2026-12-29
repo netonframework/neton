@@ -56,4 +56,41 @@ class SchedulerConcurrencyTest {
         } finally { release.complete(Unit); scheduler.shutdown(1.seconds) }
         assertEquals(0, active.value)
     }
+
+    @Test
+    fun samplingKeepsFailuresAndCountsEveryRun() = runBlocking {
+        val ctx = NetonContext(emptyArray())
+        val done = MutableStateFlow(listOf<Long>())
+        val errors = MutableStateFlow(0)
+        val logger = object : Logger {
+            override fun trace(msg: String, fields: Fields) {}
+            override fun debug(msg: String, fields: Fields) {}
+            override fun info(msg: String, fields: Fields) { if (msg == "job.done") done.update { it + fields["successCount"] as Long } }
+            override fun warn(msg: String, fields: Fields, cause: Throwable?) {}
+            override fun error(msg: String, fields: Fields, cause: Throwable?) { errors.update { it + 1 } }
+        }
+        ctx.bind(LoggerFactory::class, object : LoggerFactory { override fun get(name: String) = logger })
+        val count = MutableStateFlow(0)
+        val scheduler = CoroutineJobScheduler(listOf(JobDefinition("test", JobSchedule.FixedRate(1000),
+            ExecutionMode.ALL_NODES, 1000, false, {
+                object : JobExecutor {
+                    override suspend fun run(ctx: JobContext) {
+                        count.update { it + 1 }
+                        if (count.value == 2) error("fixture")
+                    }
+                }
+            })), true, 1.seconds, ctx, successLogEvery = 3)
+        try {
+            withTimeout(5000) {
+                repeat(5) { i ->
+                    scheduler.trigger("test")
+                    while (scheduler.snapshot().single().runCount <= i) yield()
+                    delay(20) // allow asynchronous listener and unlock to finish
+                }
+            }
+        } finally { scheduler.shutdown(1.seconds) }
+        assertEquals(listOf(1L, 3L), done.value)
+        assertEquals(1, errors.value)
+        assertEquals(5L, scheduler.snapshot().single().runCount)
+    }
 }

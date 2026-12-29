@@ -11,5 +11,7 @@ data class JobsConfig(
     /** 外部注入 registry（测试用）；null 时使用 KSP 生成的 defaultJobRegistry() */
     var registry: JobRegistry? = null,
     /** 外部注入 listener（可选） */
-    var listener: JobExecutionListener? = null
+    var listener: JobExecutionListener? = null,
+    /** 1 keeps per-run INFO. Higher values log the first success and every Nth per job. */
+    var successLogEvery: Int = 1
 )

@@ -27,7 +27,8 @@ internal class CoroutineJobScheduler(
     private val definitions: List<JobDefinition>,
     private val globalEnabled: Boolean,
     private val shutdownTimeout: Duration,
-    private val ctx: NetonContext
+    private val ctx: NetonContext,
+    private val successLogEvery: Int = 1
 ) : JobScheduler {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -216,7 +217,8 @@ internal class CoroutineJobScheduler(
             logger = jobLogger
         )
 
-        jobLogger.info("job.started", mapOf("jobId" to def.id, "fireTime" to fireTime))
+        if (successLogEvery == 1) jobLogger.info("job.started", mapOf("jobId" to def.id, "fireTime" to fireTime))
+        else jobLogger.debug("job.started", mapOf("jobId" to def.id, "fireTime" to fireTime))
         notifyListener { listener?.onStart(def.id, fireTime) }
 
         val startTime = kotlin.time.TimeSource.Monotonic.markNow()
@@ -228,7 +230,15 @@ internal class CoroutineJobScheduler(
             status.snapshot.update { it.copy(lastFireTime = fireTime, lastDuration = duration,
                 lastResult = JobResult.SUCCESS, runCount = it.runCount + 1) }
 
-            jobLogger.info("job.done", mapOf("jobId" to def.id, "fireTime" to fireTime, "duration" to duration))
+            val snapshot = status.snapshot.value
+            val successes = snapshot.runCount - snapshot.failCount
+            val fields = mapOf("jobId" to def.id, "fireTime" to fireTime, "duration" to duration,
+                "successCount" to successes, "failCount" to snapshot.failCount)
+            if (duration >= 1000L || successes == 1L || successes % successLogEvery == 0L) {
+                jobLogger.info("job.done", fields)
+            } else {
+                jobLogger.debug("job.done", fields)
+            }
             notifyListener { listener?.onSuccess(def.id, fireTime, duration) }
         } catch (e: CancellationException) {
             throw e // 不捕获取消异常
