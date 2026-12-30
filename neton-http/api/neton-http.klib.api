@@ -1085,6 +1085,10 @@ final class neton.http.engine.default/DefaultHttpOptions { // neton.http.engine.
     final val tlsHandshakeTimeoutMillis // neton.http.engine.default/DefaultHttpOptions.tlsHandshakeTimeoutMillis|{}tlsHandshakeTimeoutMillis[0]
         final fun <get-tlsHandshakeTimeoutMillis>(): kotlin/Long // neton.http.engine.default/DefaultHttpOptions.tlsHandshakeTimeoutMillis.<get-tlsHandshakeTimeoutMillis>|<get-tlsHandshakeTimeoutMillis>(){}[0]
 
+    final var h2cOnly // neton.http.engine.default/DefaultHttpOptions.h2cOnly|{}h2cOnly[0]
+        final fun <get-h2cOnly>(): kotlin/Boolean // neton.http.engine.default/DefaultHttpOptions.h2cOnly.<get-h2cOnly>|<get-h2cOnly>(){}[0]
+        final fun <set-h2cOnly>(kotlin/Boolean) // neton.http.engine.default/DefaultHttpOptions.h2cOnly.<set-h2cOnly>|<set-h2cOnly>(kotlin.Boolean){}[0]
+
     final object Companion { // neton.http.engine.default/DefaultHttpOptions.Companion|null[0]
         final const val DEFAULT_MAX_REQUEST_BODY_BYTES // neton.http.engine.default/DefaultHttpOptions.Companion.DEFAULT_MAX_REQUEST_BODY_BYTES|{}DEFAULT_MAX_REQUEST_BODY_BYTES[0]
             final fun <get-DEFAULT_MAX_REQUEST_BODY_BYTES>(): kotlin/Long // neton.http.engine.default/DefaultHttpOptions.Companion.DEFAULT_MAX_REQUEST_BODY_BYTES.<get-DEFAULT_MAX_REQUEST_BODY_BYTES>|<get-DEFAULT_MAX_REQUEST_BODY_BYTES>(){}[0]

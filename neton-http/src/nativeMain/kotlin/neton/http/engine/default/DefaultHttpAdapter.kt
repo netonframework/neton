@@ -91,6 +91,9 @@ public class DefaultHttpOptions(
     public val maxBufferedRequestBytes: Long = 128L * 1024 * 1024,
     public val requestBodyTimeoutMillis: Long = 30_000,
 ) {
+    /** Set before constructing the adapter for a dedicated prior-knowledge HTTP/2 cleartext listener. */
+    public var h2cOnly: Boolean = false
+
     init {
         require(reactors >= 1) { "reactors must be >= 1" }
         require(maxRequestBodyBytes in 1..(Int.MAX_VALUE / 2).toLong()) { "invalid request body limit" }
@@ -153,12 +156,15 @@ public class DefaultHttpAdapter(
     private val shutdownGraceMillis: Long =
         if (serverConfig.timeout > 0) minOf(serverConfig.timeout, 5_000L) else 5_000L
 
+    private val h2cOnly = options.h2cOnly.also {
+        require(!it || serverConfig.tls == null) { "h2c requires a cleartext listener" }
+    }
     private val autoConfig = AutoServerConfig(
         // HTTP/1 request bodies are timed by the connection itself (armed only once it has to wait for body bytes);
         // HTTP/2 streams are timed around the read in handle().
-        Http1ServerConfig(maxRequestBodySize = options.maxRequestBodyBytes, bodyReadTimeoutMillis = options.requestBodyTimeoutMillis),
+        Http1ServerConfig(requireHost = true, maxRequestBodySize = options.maxRequestBodyBytes, bodyReadTimeoutMillis = options.requestBodyTimeoutMillis),
         Http2ServerConfig(),
-    )
+    ).apply { if (h2cOnly) http2Only() }
 
 
     override val capabilities: Set<HttpCapability> = setOf(
@@ -291,7 +297,7 @@ public class DefaultHttpAdapter(
         val connectionHandlers = SupervisorJob(handlerJob)
         val handlerScope = CoroutineScope(connectionHandlers + Dispatchers.Default)
         var pending: Pair<neton.http.Extensions, neton.core.http.upgrade.UpgradeDecision.Accept>? = null
-        val upgrades = dispatcher.hasUpgrades
+        val upgrades = !h2cOnly && dispatcher.hasUpgrades
         // HTTP/1 finishes encoding one response before calling the service again.
         // HTTP/2 streams overlap and must never share mutable response headers.
         val h1Headers = neton.http.header.HeaderMap.new()
