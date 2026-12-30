@@ -17,8 +17,8 @@ repositories {
     mavenCentral()
 }
 
-val netonstreamIo = "com.netonstream:io:0.5.0"
-val netonstreamHttp = "com.netonstream:http:0.5.1"
+val netonstreamIo = "com.netonstream:io:0.5.1"
+val netonstreamHttp = "com.netonstream:http:0.5.2"
 val netonstreamTls = "com.netonstream:tls:0.4.0"
 
 kotlin {

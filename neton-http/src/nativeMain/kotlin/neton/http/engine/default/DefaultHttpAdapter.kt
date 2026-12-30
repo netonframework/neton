@@ -91,6 +91,11 @@ public class DefaultHttpOptions(
     public val maxBufferedRequestBytes: Long = 128L * 1024 * 1024,
     public val requestBodyTimeoutMillis: Long = 30_000,
 ) {
+    /** HTTP/2 preface and SETTINGS acknowledgement deadlines, independent of the TLS handshake. Null disables it. */
+    public var http2HandshakeTimeoutMillis: Long? = 10_000
+    /** Idle time without open streams before graceful shutdown. Null disables it. */
+    public var http2IdleTimeoutMillis: Long? = 60_000
+
     /** Set before constructing the adapter for a dedicated prior-knowledge HTTP/2 cleartext listener. */
     public var h2cOnly: Boolean = false
 
@@ -163,7 +168,10 @@ public class DefaultHttpAdapter(
         // HTTP/1 request bodies are timed by the connection itself (armed only once it has to wait for body bytes);
         // HTTP/2 streams are timed around the read in handle().
         Http1ServerConfig(requireHost = true, maxRequestBodySize = options.maxRequestBodyBytes, bodyReadTimeoutMillis = options.requestBodyTimeoutMillis),
-        Http2ServerConfig(),
+        Http2ServerConfig()
+            .handshakeTimeout(options.http2HandshakeTimeoutMillis?.milliseconds)
+            .settingsAckTimeout(options.http2HandshakeTimeoutMillis?.milliseconds)
+            .idleTimeout(options.http2IdleTimeoutMillis?.milliseconds),
     ).apply { if (h2cOnly) http2Only() }
 
 

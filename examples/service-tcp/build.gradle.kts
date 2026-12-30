@@ -20,7 +20,7 @@ kotlin {
     }
     sourceSets.commonMain.dependencies {
         implementation(project(":neton-core"))
-        implementation("com.netonstream:io:0.5.0")
+        implementation("com.netonstream:io:0.5.1")
         implementation(libs.kotlinx.coroutines.core)
     }
 }

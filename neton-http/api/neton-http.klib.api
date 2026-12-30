@@ -1088,6 +1088,12 @@ final class neton.http.engine.default/DefaultHttpOptions { // neton.http.engine.
     final var h2cOnly // neton.http.engine.default/DefaultHttpOptions.h2cOnly|{}h2cOnly[0]
         final fun <get-h2cOnly>(): kotlin/Boolean // neton.http.engine.default/DefaultHttpOptions.h2cOnly.<get-h2cOnly>|<get-h2cOnly>(){}[0]
         final fun <set-h2cOnly>(kotlin/Boolean) // neton.http.engine.default/DefaultHttpOptions.h2cOnly.<set-h2cOnly>|<set-h2cOnly>(kotlin.Boolean){}[0]
+    final var http2HandshakeTimeoutMillis // neton.http.engine.default/DefaultHttpOptions.http2HandshakeTimeoutMillis|{}http2HandshakeTimeoutMillis[0]
+        final fun <get-http2HandshakeTimeoutMillis>(): kotlin/Long? // neton.http.engine.default/DefaultHttpOptions.http2HandshakeTimeoutMillis.<get-http2HandshakeTimeoutMillis>|<get-http2HandshakeTimeoutMillis>(){}[0]
+        final fun <set-http2HandshakeTimeoutMillis>(kotlin/Long?) // neton.http.engine.default/DefaultHttpOptions.http2HandshakeTimeoutMillis.<set-http2HandshakeTimeoutMillis>|<set-http2HandshakeTimeoutMillis>(kotlin.Long?){}[0]
+    final var http2IdleTimeoutMillis // neton.http.engine.default/DefaultHttpOptions.http2IdleTimeoutMillis|{}http2IdleTimeoutMillis[0]
+        final fun <get-http2IdleTimeoutMillis>(): kotlin/Long? // neton.http.engine.default/DefaultHttpOptions.http2IdleTimeoutMillis.<get-http2IdleTimeoutMillis>|<get-http2IdleTimeoutMillis>(){}[0]
+        final fun <set-http2IdleTimeoutMillis>(kotlin/Long?) // neton.http.engine.default/DefaultHttpOptions.http2IdleTimeoutMillis.<set-http2IdleTimeoutMillis>|<set-http2IdleTimeoutMillis>(kotlin.Long?){}[0]
 
     final object Companion { // neton.http.engine.default/DefaultHttpOptions.Companion|null[0]
         final const val DEFAULT_MAX_REQUEST_BODY_BYTES // neton.http.engine.default/DefaultHttpOptions.Companion.DEFAULT_MAX_REQUEST_BODY_BYTES|{}DEFAULT_MAX_REQUEST_BODY_BYTES[0]
