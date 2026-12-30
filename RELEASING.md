@@ -42,7 +42,7 @@ signingInMemoryKeyPassword=<key passphrase>
 
 The signing public key must be on a keyserver (`keyserver.ubuntu.com` or `keys.openpgp.org`).
 
-## 1.2.0-beta.1 publication order
+## 1.2.0 publication order
 
 Use Kotlin 2.5.0. Publish the independent protocol releases in dependency order.
 Verify the preceding coordinates from Central before building the next release.
@@ -50,10 +50,10 @@ Verify the preceding coordinates from Central before building the next release.
 | Repository | Version | Root artifacts |
 | --- | --- | --- |
 | io | 0.5.0 | io, io-testkit |
-| http | 0.4.0 | http |
+| http | 0.5.0 | http |
 | websocket | 0.4.0 | websocket |
 | tls | 0.4.0 | tls, tls-http, tls-websocket |
-| neton | 1.2.0-beta.1 | 17 Native modules, neton-ksp and neton-bom |
+| neton | 1.2.0 | 17 Native modules, neton-ksp and neton-bom |
 
 Keep the OpenSSL wrapper at 4.1.0-1. Reconcile its composite-build revision
 with the published tag before declaring the protocol baseline complete.
@@ -65,7 +65,7 @@ clean staged repository separately. For example, run this from the framework che
 
 ```sh
 python3 scripts/central-release.py bundle --repo build/staging-repo \
-  --version 1.2.0-beta.1 --name neton --modules neton
+  --version 1.2.0 --name neton --modules neton
 ```
 
 Upload the signed archive at https://central.sonatype.com/publishing/deployments
