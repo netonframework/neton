@@ -43,6 +43,14 @@ internal object RespReply {
         }
     }
 
+    /** A failed LREM must not look like a successful command removing zero rows. */
+    fun integer(reply: String): Long {
+        val text = reply.removeSuffix("\r\n")
+        if (text.startsWith("-")) throw RedisException(text.drop(1))
+        return text.removePrefix(":").toLongOrNull()
+            ?: throw RedisException("malformed integer reply")
+    }
+
     private fun indexOfCrlf(bytes: ByteArray): Int {
         for (i in 0 until bytes.size - 1) {
             if (bytes[i] == CR && bytes[i + 1] == LF) return i
