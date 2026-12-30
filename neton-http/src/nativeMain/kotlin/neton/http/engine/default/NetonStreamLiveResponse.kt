@@ -193,6 +193,8 @@ private class SimpleMutableHeaders : MutableHeaders {
         val name = singleName
         return when {
             current != null -> if (current.isEmpty()) emptyMap() else current.mapValues { it.value.toList() }
+            name == "Content-Type" -> ContentTypeSnapshot.forValue(singleValue!!)?.headers
+                ?: mapOf(name to listOf(singleValue!!))
             name != null -> mapOf(name to listOf(singleValue!!))
             else -> emptyMap()
         }.also { snapshot = it }

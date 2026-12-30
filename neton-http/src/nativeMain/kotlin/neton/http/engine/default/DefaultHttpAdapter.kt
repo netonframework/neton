@@ -1,5 +1,7 @@
 package neton.http.engine.default
 
+import kotlinx.coroutines.async
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -290,8 +292,12 @@ public class DefaultHttpAdapter(
         val handlerScope = CoroutineScope(connectionHandlers + Dispatchers.Default)
         var pending: Pair<neton.http.Extensions, neton.core.http.upgrade.UpgradeDecision.Accept>? = null
         val upgrades = dispatcher.hasUpgrades
+        // HTTP/1 finishes encoding one response before calling the service again.
+        // HTTP/2 streams overlap and must never share mutable response headers.
+        val h1Headers = neton.http.header.HeaderMap.new()
         val service = HttpService { request ->
             handle(request, peer, handlerScope, tls != null,
+                if (request.version === StreamVersion.HTTP_11) h1Headers else null,
                 if (upgrades) { decision ->
                     check(pending == null) { "Multiple upgrades on one connection" }
                     pending = request.extensions to decision
@@ -353,6 +359,7 @@ public class DefaultHttpAdapter(
         peer: String = "",
         handlerScope: CoroutineScope = this.handlerScope,
         secure: Boolean = false,
+        h1Headers: neton.http.header.HeaderMap<neton.http.header.HeaderValue>? = null,
         onUpgrade: ((neton.core.http.upgrade.UpgradeDecision.Accept) -> Unit)? = null,
     ): StreamResponse<out StreamBody> {
         val connectionJob = currentCoroutineContext()[Job]
@@ -396,7 +403,7 @@ public class DefaultHttpAdapter(
             } catch (_: BodyBudgetExceeded) {
                 return rejection(503).toStreamResponse(connectionJob)
             } ?: return bodyTooLarge(dispatcher).toStreamResponse(connectionJob)
-            val acceptEncoding = headerString(request, "accept-encoding")
+            val acceptEncoding = if (serverConfig.enableCompression) headerString(request, "accept-encoding") else null
             val buffered = request.toBuffered(body, peer, secure,
                 onUpgrade != null && request.extensions.get<neton.http.OnUpgrade>() != null)
             if (buffered.canUpgrade) {
@@ -409,11 +416,11 @@ public class DefaultHttpAdapter(
                 }
                 return result.toEngine().toStreamResponse(connectionJob)
             }
-            val ready = CompletableDeferred<EngineResponse>()
+            val ready = ResponseHandoff()
             val live = NetonStreamLiveResponse(
                 corsHeaders = dispatcher.corsHeaders(buffered),
                 channelCapacity = options.streamQueueCapacity,
-                onStreamStart = { ready.complete(it) },
+                onStreamStart = ready,
             )
             // Enter the release guard inline even if cancellation races submission. The timeout
             // and shared permit cover the dispatcher wait as well as suspended business work.
@@ -421,39 +428,56 @@ public class DefaultHttpAdapter(
             val scheduler = target
             val budget = policy.application
             val observeDispatch = policy.observeHttpDispatch
-            val handler = handlerScope.launch(scheduler ?: Dispatchers.Default, start = CoroutineStart.UNDISPATCHED) {
-                try {
-                    currentCoroutineContext().ensureActive()
-                    suspend fun dispatch(): EngineResponse? {
-                        val start = observeDispatch?.let { kotlin.time.TimeSource.Monotonic.markNow() }
-                        if (scheduler != null) yield()
-                        if (start != null) runCatching { observeDispatch(start.elapsedNow()) }
-                        return respond(buffered, live, acceptEncoding)
-                    }
-                    suspend fun timed(): EngineResponse? = if (serverConfig.timeout > 0) {
-                        WorkDeadline.within(serverConfig.timeout.milliseconds) { dispatch() }
-                    } else dispatch()
-                    val response = if (budget == null) timed() else budget.run { timed() }
-                    if (response != null) ready.complete(response)
-                } catch (_: CapacityExceeded) {
-                    if (!live.isStreaming) ready.complete(failure(503))
-                } catch (_: TimeoutCancellationException) {
-                    // Once streaming, the head is out: nothing can be sent but the end of the body.
-                    if (!live.isStreaming) ready.complete(failure(504))
-                } catch (_: CancellationException) {
-                    if (!live.isStreaming) ready.complete(failure(503))
+            var immediate: EngineResponse? = null
+            val handler = if (scheduler == null && budget == null && serverConfig.timeout <= 0) {
+                val startMs = dispatcher.requestStart()
+                val log = try {
+                    handlerScope.coroutineContext.ensureActive()
+                    dispatcher.requestContext(buffered, startMs)
                 } catch (t: Throwable) {
-                    // 非 Exception 的 Throwable（Error 级，如 StackOverflow/OOM）会绕过 dispatcher 的
-                    // catch(Exception) 兜底逃到这里；此前被静默吞成 500，error.log 无任何记录、
-                    // access log 只留 routePattern=- 的默认值，线上极难定位。必须打出来。
-                    logger()?.error(
-                        "http.unhandled",
-                        fields = mapOf("method" to buffered.method, "path" to buffered.path),
-                        cause = t,
-                    )
-                    if (!live.isStreaming) ready.complete(failure(500))
-                } finally {
-                    release(reserved)
+                    // No request Job owns the reservation yet. The outer finally releases it.
+                    return checkNotNull(handlerFailure(t, buffered, live)).toStreamResponse(connectionJob)
+                }
+                val id = checkNotNull(log[neton.logging.LogContext]?.requestId)
+                // Install logging on the request Job itself. Deferred completion also
+                // waits for child coroutines before releasing capacity.
+                val task = handlerScope.async(log, start = CoroutineStart.UNDISPATCHED) {
+                    coroutineContext.ensureActive()
+                    observeDispatch?.let { observer ->
+                        val start = kotlin.time.TimeSource.Monotonic.markNow()
+                        runCatching { observer(start.elapsedNow()) }
+                    }
+                    dispatcher.dispatchWithLogContext(buffered, live, startMs, id)
+                }
+                handedOff = true
+                if (task.isCompleted) {
+                    immediate = finishDirect(task, buffered, live, acceptEncoding, reserved)
+                } else {
+                    task.invokeOnCompletion {
+                        finishDirect(task, buffered, live, acceptEncoding, reserved)?.let(ready::complete)
+                    }
+                }
+                task
+            } else {
+                handlerScope.launch(scheduler ?: Dispatchers.Default, start = CoroutineStart.UNDISPATCHED) {
+                    try {
+                        currentCoroutineContext().ensureActive()
+                        suspend fun dispatch(): EngineResponse? {
+                            val start = observeDispatch?.let { kotlin.time.TimeSource.Monotonic.markNow() }
+                            if (scheduler != null) yield()
+                            if (start != null) runCatching { observeDispatch(start.elapsedNow()) }
+                            return answer(dispatcher.dispatch(buffered, live), live, acceptEncoding)
+                        }
+                        suspend fun timed(): EngineResponse? = if (serverConfig.timeout > 0) {
+                            WorkDeadline.within(serverConfig.timeout.milliseconds) { dispatch() }
+                        } else dispatch()
+                        val response = if (budget == null) timed() else budget.run { timed() }
+                        if (response != null) ready.complete(response)
+                    } catch (t: Throwable) {
+                        handlerFailure(t, buffered, live)?.let(ready::complete)
+                    } finally {
+                        release(reserved)
+                    }
                 }
             }
             handedOff = true
@@ -464,7 +488,7 @@ public class DefaultHttpAdapter(
                 handler.invokeOnCompletion { watch?.dispose() }
             }
             val response = try {
-                if (ready.isCompleted) ready.getCompleted() else ready.await()
+                immediate ?: ready.await()
             } catch (e: CancellationException) {
                 handler.cancel()
                 throw e
@@ -478,19 +502,44 @@ public class DefaultHttpAdapter(
                 response.stream.markGone()
                 return EngineResponse(response.status, response.headers, EMPTY).toStreamResponse(connectionJob)
             }
-            return response.toStreamResponse(connectionJob)
+            return response.toStreamResponse(connectionJob, h1Headers)
         } finally {
             if (!handedOff) release(reservation)
         }
     }
 
-    /** The handler's answer; null when it streamed (its head already went through `onStreamStart`). */
-    private suspend fun respond(
-        buffered: BufferedHttpRequest,
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private fun finishDirect(
+        task: Deferred<BufferedHttpResponse>,
+        request: BufferedHttpRequest,
+        live: NetonStreamLiveResponse,
+        encoding: String?,
+        reserved: Long,
+    ): EngineResponse? = try {
+        answer(task.getCompleted(), live, encoding)
+    } catch (t: Throwable) {
+        handlerFailure(t, request, live)
+    } finally {
+        release(reserved)
+    }
+
+    private fun handlerFailure(t: Throwable, request: BufferedHttpRequest, live: NetonStreamLiveResponse): EngineResponse? {
+        val status = when (t) {
+            is TimeoutCancellationException -> 504
+            is CapacityExceeded, is CancellationException -> 503
+            else -> {
+                logger()?.error("http.unhandled", fields = mapOf("method" to request.method, "path" to request.path), cause = t)
+                500
+            }
+        }
+        return if (live.isStreaming) null else failure(status)
+    }
+
+    private fun answer(
+        result: BufferedHttpResponse,
         live: NetonStreamLiveResponse,
         acceptEncoding: String?,
     ): EngineResponse? {
-        val result = dispatcher.dispatch(buffered, live)
         return when {
             result.upgrade != null -> result.toEngine()
             live.isStreaming -> null
@@ -623,7 +672,10 @@ internal suspend fun readBody(body: StreamBody, limit: Long, reserveCapacity: (I
     val declared = body.exactLength
     if (declared > limit) return null
     val initialCapacity = if (declared in 1..limit) declared.toInt() else 0
-    if (initialCapacity > 0) reserveCapacity(initialCapacity)
+    if (initialCapacity > 0) {
+        reserveCapacity(initialCapacity)
+        if (body is neton.http.Incoming) body.takeBufferedBody(initialCapacity)?.let { return it }
+    }
     var out = if (initialCapacity > 0) ByteArray(initialCapacity) else EMPTY
     var size = 0
     while (true) {
@@ -698,7 +750,7 @@ private fun bodyTooLarge(dispatcher: BufferedHttpDispatcher): EngineResponse =
  * `remoteAddress` and keeps the socket peer as `peerAddress`.
  */
 private fun StreamRequest<*>.toBuffered(body: ByteArray, peer: String, secure: Boolean, canUpgrade: Boolean): BufferedHttpRequest {
-    val headers = this.headers
+    val head = this.parts
     val uri = this.uri
     return BufferedHttpRequest(
         method = method.asStr(),
@@ -713,16 +765,16 @@ private fun StreamRequest<*>.toBuffered(body: ByteArray, peer: String, secure: B
         },
         secure = secure,
         canUpgrade = canUpgrade,
-        singleHeader = { name -> headers[name]?.let(::headerText) },
+        singleHeader = { name -> head.header(name)?.let(::headerText) },
         headersProvider = {
             val map = LinkedHashMap<String, MutableList<String>>()
-            headers.forEach { name, value -> map.getOrPut(name.asStr()) { ArrayList(1) }.add(headerText(value)) }
+            head.headers.forEach { name, value -> map.getOrPut(name.asStr()) { ArrayList(1) }.add(headerText(value)) }
             map
         },
     )
 }
 
-private fun headerString(request: StreamRequest<*>, name: String): String? = request.headers[name]?.let(::headerText)
+private fun headerString(request: StreamRequest<*>, name: String): String? = request.parts.header(name)?.let(::headerText)
 
 /** Header bytes as text; values outside visible ASCII are decoded as UTF-8 rather than dropped. */
 private fun headerText(value: StreamHeaderValue): String = value.tryToStr() ?: value.asBytes().decodeToString()

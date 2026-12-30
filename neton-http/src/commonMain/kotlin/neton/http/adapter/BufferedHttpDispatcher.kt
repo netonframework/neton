@@ -72,6 +72,7 @@ import neton.logging.LoggerFactory
 import neton.logging.Logger
 import neton.logging.LogLevel
 import kotlin.concurrent.atomics.AtomicLong
+import kotlin.concurrent.atomics.AtomicReference
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.concurrent.atomics.incrementAndFetch
 import neton.http.runRateLimitPreHandle
@@ -260,7 +261,7 @@ public class BufferedHttpDispatcher(
     private var compiledRoutes: List<CompiledRoute> = emptyList()
     // 按 method 分层，键就是 path 本身：一层 Map 的话每个请求都要拼一个
     // "GET /path" 的字符串键，那是纯粹为查表而做的分配。
-    private var exactRoutes: Map<HttpMethod, Map<String, CompiledRoute>> = emptyMap()
+    private var exactRoutes: Map<HttpMethod, Map<String, MatchedRoute>> = emptyMap()
     private var tailRoutes: List<CompiledRoute> = emptyList()
     private var logScope: CoroutineScope? = null
     // bind() 时解析一次。这两个原本每请求都要走 NetonContext 查一遍（access log 一次、
@@ -305,9 +306,9 @@ public class BufferedHttpDispatcher(
             .filter { it.tailParameter != null }
             .sortedByDescending { it.prefixSegmentCount }
         exactRoutes = compiledRoutes
-            .filter { it.parameterSegments.isEmpty() && it.tailParameter == null }
+            .filter { it.parameterSegments.isEmpty() && it.tailParameter == null && isCanonicalPath(it.fullPattern) }
             .groupBy { it.route.method }
-            .mapValues { (_, routes) -> routes.associateBy { it.fullPattern } }
+            .mapValues { (_, routes) -> routes.associateBy({ it.fullPattern }, { MatchedRoute(it, emptyMap()) }) }
         logScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         cachedLogger = ctx.getOrNull(LoggerFactory::class)?.get("neton.http")
         cachedCors = ctx.getOrNull(CorsConfig::class)
@@ -356,107 +357,138 @@ public class BufferedHttpDispatcher(
      * 如 Ktor）；handler 提交后返回的 [BufferedHttpResponse.streamed] 为 true，适配器不再写出。
      * null 时 handler 写入内存缓冲，返回完整 [BufferedHttpResponse] 由 transport 写出。
      */
-    @OptIn(ExperimentalUuidApi::class)
     public suspend fun dispatch(request: BufferedHttpRequest, liveResponse: HttpResponse?): BufferedHttpResponse {
-        val startMs = if (accessObservabilityOn) kotlin.time.Clock.System.now().toEpochMilliseconds() else 0L
+        val startMs = requestStart()
+        val context = requestContext(request, startMs)
+        return kotlinx.coroutines.withContext(context) {
+            dispatchWithLogContext(request, liveResponse, startMs, checkNotNull(context[LogContext]?.requestId))
+        }
+    }
+
+    internal fun requestStart(): Long =
+        if (accessObservabilityOn) kotlin.time.Clock.System.now().toEpochMilliseconds() else 0L
+
+    @OptIn(ExperimentalUuidApi::class)
+    internal fun requestContext(request: BufferedHttpRequest, startMs: Long): kotlin.coroutines.CoroutineContext {
         val ingress = traceIngress
         if (ingress != null) {
             val trusted = ingress.accepts(request.remoteAddress)
             val trace = inboundTrace(if (trusted) request.headers else null)
-            return kotlinx.coroutines.withContext(trace + LogContext(traceId = trace.traceId, requestId = trace.spanId)) {
-                dispatchWithLogContext(request, liveResponse, startMs, trace.spanId)
-            }
+            return trace + LogContext(traceId = trace.traceId, requestId = trace.spanId)
         }
         val traceId = if (routeDiagnosticsOn) Uuid.random().toString()
         else request.header("X-Request-Id")?.takeIf { it.isNotBlank() } ?: requestTraceId(startMs)
-        return kotlinx.coroutines.withContext(LogContext(traceId = traceId, requestId = traceId)) {
-            dispatchWithLogContext(request, liveResponse, startMs, traceId)
-        }
+        return LogContext(traceId = traceId, requestId = traceId)
     }
 
-    private suspend fun dispatchWithLogContext(
+    internal suspend fun dispatchWithLogContext(
         request: BufferedHttpRequest,
         liveResponse: HttpResponse?,
         startMs: Long,
         traceId: String,
     ): BufferedHttpResponse {
-        var status = 200
-        var routePattern: String? = null
-        var bytesOut = 0L
-        var context: BufferedHttpContext? = null
-        try {
-            val outcome = if (request.method.equals("OPTIONS", ignoreCase = true) &&
-                request.header("Access-Control-Request-Method") != null
-            ) {
-                DispatchOutcome(preflightResponse(request), null)
-            } else {
-                dispatchRoute(request, liveResponse, traceId)
-            }
-            context = outcome.context
-            routePattern = outcome.routePattern
-            status = outcome.response.status
-            bytesOut = if (outcome.response.streamed) liveResponse?.bytesOut ?: 0L else outcome.response.body.size.toLong()
-            return applyCors(request, outcome.response)
-        } finally {
-            if (accessObservabilityOn) {
-                val endMs = kotlin.time.Clock.System.now().toEpochMilliseconds()
-                recordDispatch(request, context, traceId, routePattern, status, startMs, endMs, bytesOut)
-            }
-        }
+        if (accessObservabilityOn) return dispatchWithAccessLog(request, liveResponse, startMs, traceId)
+        if (corsConfig() == null) return dispatchRequest(request, liveResponse, traceId, null)
+        return dispatchWithCors(request, liveResponse, traceId)
     }
 
-    private data class DispatchOutcome(
-        val response: BufferedHttpResponse,
-        val routePattern: String?,
-        val context: BufferedHttpContext? = null,
-    )
+    private suspend fun dispatchWithCors(
+        request: BufferedHttpRequest,
+        liveResponse: HttpResponse?,
+        traceId: String,
+    ): BufferedHttpResponse = applyCors(request, dispatchRequest(request, liveResponse, traceId, null))
+
+    private class AccessDetails {
+        var routePattern: String? = null
+        var context: BufferedHttpContext? = null
+    }
+
+    private suspend fun dispatchRequest(
+        request: BufferedHttpRequest,
+        liveResponse: HttpResponse?,
+        traceId: String,
+        access: AccessDetails?,
+    ): BufferedHttpResponse {
+        if (request.method.equals("OPTIONS", ignoreCase = true) &&
+            request.header("Access-Control-Request-Method") != null
+        ) return preflightResponse(request)
+        return dispatchRoute(request, liveResponse, traceId, access)
+    }
+
+    private suspend fun dispatchWithAccessLog(
+        request: BufferedHttpRequest,
+        liveResponse: HttpResponse?,
+        startMs: Long,
+        traceId: String,
+    ): BufferedHttpResponse {
+        val access = AccessDetails()
+        var completed: AccessDetails? = null
+        var status = 200
+        var bytesOut = 0L
+        try {
+            val response = dispatchRequest(request, liveResponse, traceId, access)
+            completed = access
+            status = response.status
+            bytesOut = if (response.streamed) liveResponse?.bytesOut ?: 0L else response.body.size.toLong()
+            return applyCors(request, response)
+        } finally {
+            val endMs = kotlin.time.Clock.System.now().toEpochMilliseconds()
+            recordDispatch(request, completed?.context, traceId, completed?.routePattern, status, startMs, endMs, bytesOut)
+        }
+    }
 
     private suspend fun dispatchRoute(
         request: BufferedHttpRequest,
         liveResponse: HttpResponse?,
         traceId: String,
-    ): DispatchOutcome {
-        val engine = requestEngine ?: return DispatchOutcome(
-            errorResponse(
-                HttpStatus.SERVICE_UNAVAILABLE,
-                NetonErrorCode.SERVICE_UNAVAILABLE,
-                NetonErrorMessage.SERVICE_UNAVAILABLE,
-            ),
-            null,
+        access: AccessDetails?,
+    ): BufferedHttpResponse {
+        if (requestEngine == null) return errorResponse(
+            HttpStatus.SERVICE_UNAVAILABLE,
+            NetonErrorCode.SERVICE_UNAVAILABLE,
+            NetonErrorMessage.SERVICE_UNAVAILABLE,
         )
-        val method = request.method.toHttpMethod() ?: return DispatchOutcome(
-            errorResponse(
-                HttpStatus.METHOD_NOT_ALLOWED,
-                NetonErrorCode.OPERATION_NOT_ALLOWED,
-                NetonErrorMessage.METHOD_NOT_ALLOWED,
-            ),
-            null,
+        val method = request.method.toHttpMethod() ?: return errorResponse(
+            HttpStatus.METHOD_NOT_ALLOWED,
+            NetonErrorCode.OPERATION_NOT_ALLOWED,
+            NetonErrorMessage.METHOD_NOT_ALLOWED,
         )
-        val matched = lookupRoute(method, request.path) ?: return DispatchOutcome(
-            errorResponse(
-                HttpStatus.NOT_FOUND,
-                NetonErrorCode.RESOURCE_NOT_FOUND,
-                NetonErrorMessage.ROUTE_NOT_FOUND,
-            ),
-            null,
+        val matched = lookupRoute(method, request.path) ?: return errorResponse(
+            HttpStatus.NOT_FOUND,
+            NetonErrorCode.RESOURCE_NOT_FOUND,
+            NetonErrorMessage.ROUTE_NOT_FOUND,
         )
 
         val context = BufferedHttpContext(request, method, matched.pathParameters, appContext, traceId, liveResponse)
-        val call = if (matched.compiled.observers.isEmpty()) null else ObservedCall(traceId.takeIf { routeDiagnosticsOn }).also {
+        if (access != null) {
+            access.context = context
+            access.routePattern = matched.compiled.fullPattern
+        }
+        // Only observed routes need a continuation for completion notification.
+        if (matched.compiled.observers.isEmpty()) return invokeRoute(matched, context, request, null)
+        return invokeObservedRoute(matched, context, request)
+    }
+
+    private suspend fun invokeObservedRoute(
+        matched: MatchedRoute,
+        context: BufferedHttpContext,
+        request: BufferedHttpRequest,
+    ): BufferedHttpResponse {
+        val call = ObservedCall(context.traceId.takeIf { routeDiagnosticsOn }).also {
             context.setAttribute(RouteLifecycleAttributes.INVOCATION_ID, it.id)
             context.setAttribute(RouteLifecycleAttributes.ENDPOINT, matched.compiled.endpoint)
         }
         var status: Int? = null
         try {
-            return invokeRoute(matched, context, request, call).also { status = it.response.status }
+            return invokeRoute(matched, context, request, call).also { status = it.status }
         } catch (e: CancellationException) {
-            call?.result = RouteResult.CANCELLED
+            call.result = RouteResult.CANCELLED
             throw e
         } catch (e: Throwable) {
-            call?.result = RouteResult.FAILED
+            call.result = RouteResult.FAILED
             throw e
         } finally {
-            if (call != null) notifyCompletion(matched.compiled, context, call, status)
+            notifyCompletion(matched.compiled, context, call, status)
         }
     }
 
@@ -465,12 +497,12 @@ public class BufferedHttpDispatcher(
         context: BufferedHttpContext,
         request: BufferedHttpRequest,
         call: ObservedCall?,
-    ): DispatchOutcome {
+    ): BufferedHttpResponse {
         val traceId = context.traceId
         return try {
             if (admissionGate?.allow(context, matched.routeGroup) == false) {
                 call?.result = RouteResult.REJECTED
-                return DispatchOutcome(snapshotResponse(context), matched.compiled.fullPattern, context)
+                return snapshotResponse(context)
             }
             call?.phase = RoutePhase.SECURITY
             runSecurity(matched, context, request)
@@ -480,14 +512,14 @@ public class BufferedHttpDispatcher(
             if (!allowed) {
                 call?.result = RouteResult.REJECTED
                 // gate 已把 429（含 X-RateLimit-* / Retry-After）写入 response，直接快照返回。
-                return DispatchOutcome(snapshotResponse(context), matched.compiled.fullPattern, context)
+                return snapshotResponse(context)
             }
 
             matched.route.upgrade?.let { endpoint ->
                 call?.phase = RoutePhase.UPGRADE
                 if (!request.canUpgrade || request.protocolVersion != "HTTP/1.1") {
                     call?.result = RouteResult.REJECTED
-                    return DispatchOutcome(BufferedHttpResponse(426), matched.compiled.fullPattern, context)
+                    return BufferedHttpResponse(426)
                 }
                 val args = ArgsView(matched.pathParameters,
                     { name -> queryParamFirst(request.query, name) },
@@ -512,7 +544,7 @@ public class BufferedHttpDispatcher(
                         )
                     }
                 }
-                return DispatchOutcome(response, matched.compiled.fullPattern, context)
+                return response
             }
 
             val args = ArgsView(
@@ -537,17 +569,13 @@ public class BufferedHttpDispatcher(
             } else {
                 successResponse(result, context)
             }
-            DispatchOutcome(response, matched.compiled.fullPattern, context)
+            response
         } catch (e: ValidationException) {
             call?.errorCode = NetonErrorCode.INVALID_PARAMS
             call?.result = RouteResult.REJECTED
             // ValidationException 默认走 InvalidParams（spec ERROR_CODE_SPEC §3）；
             // 业务侧需要更细错误码请直接 throw HttpException(code, ...)
-            DispatchOutcome(
-                envelopeResponse(HttpStatus.BAD_REQUEST, ApiEnvelope.error(NetonErrorCode.INVALID_PARAMS, e.message, e.errors)),
-                matched.compiled.fullPattern,
-                context,
-            )
+            envelopeResponse(HttpStatus.BAD_REQUEST, ApiEnvelope.error(NetonErrorCode.INVALID_PARAMS, e.message, e.errors))
         } catch (e: RawResponseException) {
             call?.result = if (e.status >= 500) RouteResult.FAILED else RouteResult.REJECTED
             // 认证器按对外协议给的原样响应（不套信封）；和 HttpException 一样属于预期内的客户端错误
@@ -555,14 +583,10 @@ public class BufferedHttpDispatcher(
                 "http.error",
                 fields = mapOf("method" to request.method, "path" to matched.compiled.fullPattern, "status" to e.status, "traceId" to traceId),
             )
-            DispatchOutcome(
-                BufferedHttpResponse(
-                    status = e.status,
-                    headers = mapOf("Content-Type" to listOf(e.contentType)) + e.headers.mapValues { (_, value) -> listOf(value) },
-                    body = e.body.encodeToByteArray(),
-                ),
-                matched.compiled.fullPattern,
-                context,
+            BufferedHttpResponse(
+                status = e.status,
+                headers = mapOf("Content-Type" to listOf(e.contentType)) + e.headers.mapValues { (_, value) -> listOf(value) },
+                body = e.body.encodeToByteArray(),
             )
         } catch (e: HttpException) {
             // body.code 是权威，HTTP status 由 framework 内部 [httpStatusForErrorCode] 推导。
@@ -584,14 +608,10 @@ public class BufferedHttpDispatcher(
                 ),
                 cause = if (isClientError) null else e,
             )
-            DispatchOutcome(
-                envelopeResponse(
-                    httpStatus,
-                    ApiEnvelope.error(e.code, e.message, e.errors),
-                    e.headers.mapValues { (_, value) -> listOf(value) },
-                ),
-                matched.compiled.fullPattern,
-                context,
+            envelopeResponse(
+                httpStatus,
+                ApiEnvelope.error(e.code, e.message, e.errors),
+                e.headers.mapValues { (_, value) -> listOf(value) },
             )
         } catch (_: neton.core.service.CapacityExceeded) {
             call?.result = RouteResult.REJECTED
@@ -599,7 +619,7 @@ public class BufferedHttpDispatcher(
             val response = if (context.response.isCommitted) snapshotResponse(context) else errorResponse(
                 HttpStatus.SERVICE_UNAVAILABLE, NetonErrorCode.SERVICE_UNAVAILABLE, NetonErrorMessage.SERVICE_UNAVAILABLE,
             )
-            DispatchOutcome(response, matched.compiled.fullPattern, context)
+            response
         } catch (e: CancellationException) {
             // 客户端断连/协程取消：不是业务错误，向上冒泡由引擎收尾（流式响应已提交时不可再写）
             throw e
@@ -613,7 +633,7 @@ public class BufferedHttpDispatcher(
                     fields = mapOf("method" to request.method, "path" to matched.compiled.fullPattern, "traceId" to traceId),
                     cause = e,
                 )
-                return DispatchOutcome(snapshotResponse(context), matched.compiled.fullPattern, context)
+                return snapshotResponse(context)
             }
             logger()?.error(
                 "http.error",
@@ -629,11 +649,7 @@ public class BufferedHttpDispatcher(
             )
             writeErrorLog(request, context, matched.compiled.fullPattern, e)
             // 兜底未捕获异常 → InternalError（spec ERROR_CODE_SPEC system 段），HTTP 仍 500
-            DispatchOutcome(
-                errorResponse(HttpStatus.INTERNAL_SERVER_ERROR, NetonErrorCode.INTERNAL_ERROR, NetonErrorMessage.INTERNAL_ERROR),
-                matched.compiled.fullPattern,
-                context,
-            )
+            errorResponse(HttpStatus.INTERNAL_SERVER_ERROR, NetonErrorCode.INTERNAL_ERROR, NetonErrorMessage.INTERNAL_ERROR)
         }
     }
 
@@ -880,12 +896,9 @@ public class BufferedHttpDispatcher(
         )
     }
 
-    private fun lookupRoute(method: HttpMethod, path: String): MatchedRoute? {
-        if (isCanonicalPath(path)) {
-            exactRoutes[method]?.get(path)?.let { return MatchedRoute(it, emptyMap()) }
-        }
-        return matchRoute(method, path)
-    }
+    // Only canonical literals enter the index. Equality proves canonicality on a hit.
+    private fun lookupRoute(method: HttpMethod, path: String): MatchedRoute? =
+        exactRoutes[method]?.get(path) ?: matchRoute(method, path)
 
     /** True when [path] already equals its [normalizePath] form, so the exact index lookup is valid. */
     private fun isCanonicalPath(path: String): Boolean {
@@ -1080,7 +1093,7 @@ public class BufferedHttpDispatcher(
          * 随机数换成单调计数器，省掉每请求一个 IntRange 对象。唯一性不变（同毫秒内靠计数器区分）。
          */
         fun requestTraceId(nowMs: Long): String =
-            "req-$nowMs-${traceCounter.incrementAndFetch()}"
+            formatRequestTraceId(nowMs, traceCounter.incrementAndFetch())
 
         fun String.toHttpMethod(): HttpMethod? =
             // HTTP methods arrive upper-case, so match them directly: this skips a
@@ -1294,43 +1307,43 @@ public class BufferedHttpDispatcher(
          * (handlers ask for `a`, `b`), and it does not need the map, its per-key
          * lists, or the decoded strings for keys nobody asked about.
          */
-        fun queryParamFirst(raw: String, name: String): String? {
-            if (raw.isEmpty()) return null
-            var start = 0
-            while (start <= raw.length) {
-                var end = raw.indexOf('&', start)
-                if (end < 0) end = raw.length
-                if (end > start) {
-                    val eq = raw.indexOf('=', start)
-                    val keyEnd = if (eq in start until end) eq else end
-                    if (matchesDecodedKey(raw, start, keyEnd, name)) {
-                        return if (eq in start until end) percentDecode(raw.substring(eq + 1, end)) else ""
-                    }
+        fun queryParamFirst(raw: String, name: String): String? =
+            firstValue(raw, name) { start, end -> percentDecode(raw.substring(start, end)) }
+
+        internal fun queryInt(raw: String, name: String): Int? =
+            firstValue(raw, name) { start, end ->
+                parseDecimal(start, end, { raw[it].code }) {
+                    percentDecode(raw.substring(start, end)).toIntOrNull()
                 }
-                start = end + 1
             }
+
+        private inline fun <T> firstValue(raw: String, name: String, read: (Int, Int) -> T): T? {
+            forEachValue(raw, name) { start, end -> return read(start, end) }
             return null
         }
 
         /** All decoded values for [name], or null if absent. Allocates only for the match. */
         fun queryParamAll(raw: String, name: String): List<String>? {
-            if (raw.isEmpty()) return null
             var out: MutableList<String>? = null
-            var start = 0
-            while (start <= raw.length) {
-                var end = raw.indexOf('&', start)
-                if (end < 0) end = raw.length
-                if (end > start) {
-                    val eq = raw.indexOf('=', start)
-                    val keyEnd = if (eq in start until end) eq else end
-                    if (matchesDecodedKey(raw, start, keyEnd, name)) {
-                        val v = if (eq in start until end) percentDecode(raw.substring(eq + 1, end)) else ""
-                        (out ?: mutableListOf<String>().also { out = it }).add(v)
-                    }
-                }
-                start = end + 1
+            forEachValue(raw, name) { start, end ->
+                (out ?: mutableListOf<String>().also { out = it }).add(percentDecode(raw.substring(start, end)))
             }
             return out
+        }
+
+        // Never search past '&' for '='. Long runs of valueless keys stay linear.
+        private inline fun forEachValue(raw: String, name: String, read: (Int, Int) -> Unit) {
+            var start = 0
+            while (start < raw.length) {
+                var keyEnd = start
+                while (keyEnd < raw.length && raw[keyEnd] != '=' && raw[keyEnd] != '&') keyEnd++
+                val hasValue = keyEnd < raw.length && raw[keyEnd] == '='
+                val value = if (hasValue) keyEnd + 1 else keyEnd
+                var end = value
+                while (end < raw.length && raw[end] != '&') end++
+                if (end > start && matchesDecodedKey(raw, start, keyEnd, name)) read(value, end)
+                start = end + 1
+            }
         }
 
         /** True when the raw key span [start,keyEnd) decodes to [name]. Fast path: no `%`/`+`. */
@@ -1451,6 +1464,15 @@ private class BufferedHttpContext(
 
 private val EMPTY_PARAMETERS: Parameters = BufferedParameters(emptyMap())
 
+/** Equivalent to queryParam(name)?.toIntOrNull(), including the first duplicate value. */
+public fun HttpRequest.queryIntOrNull(name: String): Int? =
+    if (this is BufferedHttpRequestView) queryInt(name) else queryParam(name)?.toIntOrNull()
+
+/** Parse a decimal text body with the same whitespace rules as text().trim(). */
+public suspend fun HttpRequest.textIntOrNull(): Int? =
+    if (this is BufferedHttpRequestView) textInt() else text().trim().toIntOrNull()
+
+@OptIn(ExperimentalAtomicApi::class)
 private class BufferedHttpRequestView(
     private val source: BufferedHttpRequest,
     override val method: HttpMethod,
@@ -1499,11 +1521,28 @@ private class BufferedHttpRequestView(
 
     /** 真实 socket 对端（不受 XFF 影响）：IP 白名单/可信代理判定必须以此为起点。 */
     override val peerAddress: String get() = source.remoteAddress
-    override val clientAddress: String by lazy { addressResolver?.resolve(this) ?: peerAddress }
+    // Most handlers never ask for the address. Only create the synchronized
+    // initializer on first access. Concurrent readers must all evaluate the
+    // winning Lazy so a stateful resolver runs at most once on success.
+    private val addressMemo = if (addressResolver == null) null else AtomicReference<Lazy<String>?>(null)
+    override val clientAddress: String
+        get() {
+            val memo = addressMemo ?: return peerAddress
+            memo.load()?.let { return it.value }
+            val pending = lazy { checkNotNull(addressResolver).resolve(this) }
+            return (memo.compareAndExchange(null, pending) ?: pending).value
+        }
     override val isSecure: Boolean
         get() = source.secure ?: (source.header("X-Forwarded-Proto")?.equals("https", ignoreCase = true) == true)
 
     override suspend fun body(): ByteArray = source.body.copyOf()
+    fun queryInt(name: String): Int? {
+        queryParamsOrNull?.let { return it[name]?.toIntOrNull() }
+        return BufferedHttpDispatcher.queryInt(source.query, name)
+    }
+
+    fun textInt(): Int? = decimalBody(source.body)
+
     override suspend fun text(): String = source.body.decodeToString()
     override suspend fun json(): Any = Json.parseToJsonElement(text())
 

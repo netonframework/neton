@@ -22,8 +22,10 @@ import kotlin.test.assertNull
 class QueryScanTest {
     private fun echoHandler(readAll: Boolean = false) = object : RouteHandler {
         override suspend fun invoke(context: HttpContext, args: HandlerArgs): Any {
+            val first = context.request.queryParam("k")
+            assertEquals(first?.takeIf { it.isNotBlank() }, args.first("k"))
             val out = if (readAll) (args.all("k")?.joinToString(",") ?: "null")
-                      else (context.request.queryParam("k") ?: "null")
+                      else (first ?: "null")
             context.response.write(out.encodeToByteArray()); return Unit
         }
     }
@@ -58,6 +60,8 @@ class QueryScanTest {
         assertEquals("1,2,3", get(d(readAll = true), "k=1&k=2&k=3"))
     }
     @Test fun emptyValue() = runBlocking {
+        assertEquals("", get(d(), "k=&k=second"))
+        assertEquals(" ", get(d(), "%6B=+&k=second"))
         assertEquals("", BufferedHttpDispatcher.queryParamFirst("k=&x=1", "k"))
         assertEquals("", BufferedHttpDispatcher.queryParamFirst("x=1&k", "k"))
     }

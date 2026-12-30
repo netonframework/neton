@@ -10,6 +10,45 @@ class ResponseHeadersTest {
         NetonStreamLiveResponse(cors, 1) { }
 
     @Test
+    fun commonTypesPreserveBytesAndIsolateSensitivity() {
+        for (value in listOf("text/plain; charset=utf-8", "application/json; charset=utf-8",
+            "text/html; charset=utf-8", "application/custom")) {
+            val live = response()
+            live.headers["Content-Type"] = value
+            val snapshot = live.headers.toMap()
+            assertEquals(mapOf("Content-Type" to listOf(value)), snapshot)
+            val engine = EngineResponse(200, snapshot, byteArrayOf())
+            val first = engine.toStreamResponse(null).headers["content-type"]!!
+            assertEquals(value, first.toStr())
+            first.isSensitive = true
+            val second = engine.toStreamResponse(null).headers["content-type"]!!
+            assertEquals(false, second.isSensitive)
+            live.headers.add("Set-Cookie", "session=1")
+            assertEquals(1, snapshot.size)
+            assertEquals(2, live.headers.toMap().size)
+        }
+    }
+
+    @Test
+    fun serialConnectionReusesOnlyStorageAndDropsEncoderHeaders() {
+        val storage = neton.http.header.HeaderMap.new()
+        fun send(type: String) = EngineResponse(200, mapOfType(type), byteArrayOf()).toStreamResponse(null, storage)
+        val first = send("text/plain; charset=utf-8")
+        assertSame(storage, first.headers)
+        first.headers["content-type"]!!.isSensitive = true
+        first.headers.insert("connection", neton.http.header.HeaderValue.fromStatic("close"))
+        val next = send("application/json; charset=utf-8")
+        assertSame(storage, next.headers)
+        assertEquals(1, next.headers.len())
+        assertEquals("application/json; charset=utf-8", next.headers["content-type"]!!.toStr())
+        assertEquals(false, next.headers["content-type"]!!.isSensitive)
+        val other = send("application/custom")
+        assertEquals(false, storage === other.headers)
+    }
+
+    private fun mapOfType(type: String) = response().also { it.headers["Content-Type"] = type }.headers.toMap()
+
+    @Test
     fun snapshotsSurviveReplacementPromotionAndClear() {
         val headers = response().headers
         assertEquals(emptyMap(), headers.toMap())

@@ -51,17 +51,28 @@ internal class EngineResponse(
  * Header names or values the library rejects (control characters, invalid tokens) are dropped, as
  * hyper4k's header block parser does.
  */
-internal fun EngineResponse.toStreamResponse(connectionJob: Job?): StreamResponse<out StreamBody> {
+internal fun EngineResponse.toStreamResponse(
+    connectionJob: Job?,
+    h1Headers: neton.http.header.HeaderMap<StreamHeaderValue>? = null,
+): StreamResponse<out StreamBody> {
     val parts = StreamResponseParts(status = StreamStatusCode.tryFromU16(status) ?: StreamStatusCode.INTERNAL_SERVER_ERROR)
     if (headers.isNotEmpty()) {
-        val map = parts.headers
-        for ((name, values) in headers) {
+        val common = ContentTypeSnapshot.forHeaders(headers)
+        if (common != null) {
+            // Only retain bounded, standard content types. The encoder may have
+            // inserted Connection, so clear all entries while keeping capacity.
+            if (h1Headers != null) {
+                h1Headers.clear()
+                parts.headers = h1Headers
+            }
+            parts.headers.append(StreamHeaderName.CONTENT_TYPE, common.newValue())
+        } else for ((name, values) in headers) {
             // The connection frames the body: a Content-Length of the application's could only contradict it.
             if (name.equals("Content-Length", ignoreCase = true)) continue
             val headerName = StreamHeaderName.tryFromStr(name) ?: continue
             for (value in values) {
                 val headerValue = StreamHeaderValue.tryFromStr(value) ?: continue
-                map.append(headerName, headerValue)
+                parts.headers.append(headerName, headerValue)
             }
         }
     }
