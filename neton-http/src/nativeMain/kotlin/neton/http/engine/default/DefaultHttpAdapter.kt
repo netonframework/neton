@@ -367,32 +367,29 @@ public class DefaultHttpAdapter(
             return rejection(503, !request.body.isEndStream).toStreamResponse(connectionJob)
         }
         var handedOff = false
-        var reservation = 0L
+        var initialBytes = 0L
+        var growth: BodyReservation? = null
         try {
             if (!accepting.load()) return rejection(503, !request.body.isEndStream).toStreamResponse(connectionJob)
-            if (!request.body.isEndStream) {
-                // Reserve a small initial buffer, then grow admission before growing the array.
-                val required = 2 * minOf(options.maxRequestBodyBytes, 1024)
-                if (!reserveBody(required)) return rejection(503).toStreamResponse(connectionJob)
-                reservation = required
-            }
             val body = try {
                 if (request.body.isEndStream) EMPTY
                 else {
-                    val grow: (Int) -> Unit = { capacity ->
-                        val required = 2L * capacity
-                        val extra = required - reservation
-                        if (extra > 0) {
-                            if (!reserveBody(extra)) throw BodyBudgetExceeded()
-                            reservation = required
+                    val capacity = minOf(options.maxRequestBodyBytes, 1024L).toInt()
+                    if (!reserveBody(2L * capacity)) return rejection(503).toStreamResponse(connectionJob)
+                    initialBytes = 2L * capacity
+                    // The native HTTP/1 decoder only consumes a complete fixed-length body.
+                    // Never bypass the H2 timeout or copy beyond the admitted capacity.
+                    val input = request.body
+                    val h2 = request.version === StreamVersion.HTTP_2
+                    val bufferedBody = if (!h2 && input is neton.http.Incoming) input.takeBufferedBody(capacity) else null
+                    if (bufferedBody != null) bufferedBody else {
+                        val grow = BodyReservation(initialBytes)
+                        growth = grow
+                        if (h2) {
+                            withTimeout(options.requestBodyTimeoutMillis) { readBody(input, options.maxRequestBodyBytes, grow) }
+                        } else {
+                            readBody(input, options.maxRequestBodyBytes, grow)
                         }
-                    }
-                    // HTTP/1: the connection enforces requestBodyTimeoutMillis (Http1ServerConfig.bodyReadTimeoutMillis) and
-                    // a buffered body never arms it; a kotlinx withTimeout here cost about 6,000 instructions per POST.
-                    if (request.version === StreamVersion.HTTP_2) {
-                        withTimeout(options.requestBodyTimeoutMillis) { readBody(request.body, options.maxRequestBodyBytes, grow) }
-                    } else {
-                        readBody(request.body, options.maxRequestBodyBytes, grow)
                     }
                 }
             } catch (_: TimeoutCancellationException) {
@@ -424,7 +421,7 @@ public class DefaultHttpAdapter(
             )
             // Enter the release guard inline even if cancellation races submission. The timeout
             // and shared permit cover the dispatcher wait as well as suspended business work.
-            val reserved = reservation
+            val reserved = growth?.bytes ?: initialBytes
             val scheduler = target
             val budget = policy.application
             val observeDispatch = policy.observeHttpDispatch
@@ -504,7 +501,7 @@ public class DefaultHttpAdapter(
             }
             return response.toStreamResponse(connectionJob, h1Headers)
         } finally {
-            if (!handedOff) release(reservation)
+            if (!handedOff) release(growth?.bytes ?: initialBytes)
         }
     }
 
@@ -545,6 +542,19 @@ public class DefaultHttpAdapter(
             live.isStreaming -> null
             live.isCommitted -> maybeCompress(serverConfig.enableCompression, acceptEncoding, live.completeResponse())
             else -> maybeCompress(serverConfig.enableCompression, acceptEncoding, result.toEngine())
+        }
+    }
+
+    // Allocate the growth callback only when a body actually needs the frame reader.
+    private inner class BodyReservation(initial: Long) : (Int) -> Unit {
+        var bytes = initial
+            private set
+
+        override fun invoke(capacity: Int) {
+            val required = 2L * capacity
+            if (required <= bytes) return
+            if (!reserveBody(required - bytes)) throw BodyBudgetExceeded()
+            bytes = required
         }
     }
 

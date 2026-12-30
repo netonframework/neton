@@ -207,6 +207,21 @@ class LifecycleSafetyTest {
     }
 
     @Test
+    fun cancellationReleasesTheGrownBodyReservation() = runBlocking {
+        val adapter = DefaultHttpAdapter(HttpServerConfig(port = 0, maxConnections = 10, timeout = 0),
+            DefaultHttpOptions(maxRequestBodyBytes = 4096, maxBufferedRequestBytes = 8192))
+        adapter.bindContext(fixtureContext(emptyList()))
+        val input = WaitingBody(exactLength = 3072)
+        val reader = launch { adapter.handle(Request.post("/upload").body(input)) }
+        try {
+            withTimeout(5_000) { input.reading.await() }
+            assertEquals(6144L, adapter.reservedRequestBytes)
+        } finally { reader.cancelAndJoin() }
+        assertEquals(0L, adapter.reservedRequestBytes)
+        assertEquals(0, adapter.inFlightRequests)
+    }
+
+    @Test
     fun declaredLengthReservesBeforeTheInitialAllocation() = runBlocking {
         val adapter = DefaultHttpAdapter(HttpServerConfig(port = 0, maxConnections = 10, timeout = 0),
             DefaultHttpOptions(maxRequestBodyBytes = 4096, maxBufferedRequestBytes = 8192))
