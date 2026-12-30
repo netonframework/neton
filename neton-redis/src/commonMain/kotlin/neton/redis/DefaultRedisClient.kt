@@ -210,15 +210,8 @@ class DefaultRedisClient(config: RedisConfig, private val logger: Logger? = null
         RespReply.bulkString(buf.readByteArray())
 
     /** 解析 RESP Integer 响应：:<number>\r\n */
-    private fun parseRespInteger(buf: kotlinx.io.Buffer): Long {
-        if (buf.exhausted()) return 0L
-        val text = buf.readString().trimEnd('\r', '\n')
-        // RESP integer: :<number>
-        if (text.startsWith(":")) {
-            return text.substring(1).trimEnd('\r', '\n').toLongOrNull() ?: 0L
-        }
-        return text.toLongOrNull() ?: 0L
-    }
+    private fun parseRespInteger(buf: kotlinx.io.Buffer): Long =
+        RespReply.integer(buf.readString())
 
     override suspend fun pipeline(block: RedisPipeline.() -> Unit) {
         val runner = PipelineRunner(this)

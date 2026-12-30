@@ -7,6 +7,16 @@ import kotlin.test.assertNull
 
 class RespReplyTest {
 
+    @Test
+    fun integerErrorsAreDistinctFromZero() {
+        assertEquals(0L, RespReply.integer(":0\r\n"))
+        assertEquals(-1L, RespReply.integer(":-1\r\n"))
+        assertEquals(1L, RespReply.integer("1"))
+        for (reply in listOf("", "-NOPERM denied\r\n", ":bad", ":2\r\n:3\r\n", ":9223372036854775808")) {
+            assertFailsWith<RedisException> { RespReply.integer(reply) }
+        }
+    }
+
     private fun bulk(value: String): ByteArray {
         val payload = value.encodeToByteArray()
         return "$${payload.size}\r\n".encodeToByteArray() + payload + "\r\n".encodeToByteArray()
