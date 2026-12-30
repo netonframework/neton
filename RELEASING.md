@@ -68,7 +68,7 @@ python3 scripts/central-release.py bundle --repo build/staging-repo \
   --version 1.2.0-beta.1 --name neton --modules neton
 ```
 
-Upload the signed archive at https://central.sonatype.com/publishing/deployments
+Run the quota check below before submitting the archive at https://central.sonatype.com/publishing/deployments
 and review the deployment inventory and validation status before publishing.
 Browser login replaces the API upload token only. It does not sign the files.
 
@@ -158,29 +158,31 @@ upload is a single request and cannot split.
 # 1. Build, sign and lay out every publication under build/staging-repo
 ./gradlew -Pnetonstream.local=false publishAllPublicationsToStagingLocalRepository
 
-# 2. Bundle it (repository-level metadata is not part of a bundle)
-cd build/staging-repo
-find com -name 'maven-metadata.xml*' -delete
-zip -qr ../neton-<version>.zip com
-cd -
-
-# 3. Upload with USER_MANAGED so validation can be inspected before anything goes live
-TOKEN=$(printf '%s:%s' "$SONATYPE_USER" "$SONATYPE_PASS" | base64)
-curl -X POST -H "Authorization: Bearer $TOKEN" \
-     -F "bundle=@build/neton-<version>.zip" \
-     "https://central.sonatype.com/api/v1/publisher/upload?name=neton-<version>&publishingType=USER_MANAGED"
-# → prints a deployment id
-
-# 4. Poll until VALIDATED, then publish
-curl -X POST -H "Authorization: Bearer $TOKEN" "https://central.sonatype.com/api/v1/publisher/status?id=<deployment id>"
-curl -X POST -H "Authorization: Bearer $TOKEN" "https://central.sonatype.com/api/v1/publisher/deployment/<deployment id>"
-
-# 5. Confirm every coordinate
-curl -H "Authorization: Bearer $TOKEN" \
-     "https://central.sonatype.com/api/v1/publisher/published?namespace=com.netonstream&name=neton-core&version=<version>"
+# 2. Select only the intended version in a clean staging repository
+args=(--repo build/staging-repo --version "$VERSION" --name neton --modules neton)
+python3 scripts/central-release.py bundle "${args[@]}"
+# 3. Refresh organization usage and limits from Usage Center before each upload
+export CENTRAL_QUOTA_JSON="$(cat "$QUOTA_FILE")"
+python3 scripts/central_quota.py "build/neton-$VERSION.zip"
+# 4. Only for an authorized release
+python3 scripts/central-release.py upload "${args[@]}"
+python3 scripts/central-release.py status --id "$DEPLOYMENT_ID"
+# 5. Only after VALIDATED and inventory review
+python3 scripts/central-release.py publish --id "$DEPLOYMENT_ID"
 ```
 
-Publishing to Central is irreversible. Check the validation result before step 4.
+Set VERSION to the target version. QUOTA_FILE stores a current Usage Center snapshot.
+Replace all sample numbers and the UTC month with actual values before use.
+
+```json
+{"month":"YYYY-MM","group":"com.netonstream","used":{"files":0,"bytes":0,"releases":0},"limit":{"files":1000,"bytes":80000000,"releases":7}}
+```
+
+Each primary file keeps its signature and four checksums. Never zip staging directly.
+The offline gate accepts multiple ZIPs, budgets one release per ZIP and uses the larger
+of total compressed and expanded sizes. Include pending deployments in usage, serialize
+uploads and refresh after each one. The estimate does not reserve capacity.
+Publishing to Central is irreversible.
 
 ## After publishing
 

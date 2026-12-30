@@ -14,6 +14,7 @@ import urllib.parse
 import urllib.request
 import uuid
 import zipfile
+import runpy
 
 API = "https://central.sonatype.com/api/v1/publisher"
 
@@ -44,6 +45,8 @@ def bundle(args):
                 data = item.read_bytes()
                 name = str(item.relative_to(root))
                 archive.writestr(name, data)
+                if item.suffix == ".asc":
+                    continue
                 for algorithm in ("md5", "sha1", "sha256", "sha512"):
                     archive.writestr(name + "." + algorithm, hashlib.new(algorithm, data).hexdigest())
     print(json.dumps({"bundle": str(output), "coordinates": coordinates, "artifacts": len(files)}))
@@ -63,6 +66,7 @@ def main():
         if not all((args.repo, args.version, args.name, args.modules)):
             parser.error("--repo, --version, --name and --modules are required")
         output = bundle(args)
+        runpy.run_path(str(Path(__file__).with_name("central_quota.py")))["check"]([output], required=args.action == "upload")
         if args.action == "bundle":
             return
         receipt = output.with_suffix(".deployment-id")

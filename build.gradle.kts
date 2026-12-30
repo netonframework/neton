@@ -162,14 +162,7 @@ subprojects {
                     ?.let { rootProject.uri(it).also { uri -> require(uri.scheme == "file") { "stagingLocal must be a local file repository" } } }
                     ?: uri(rootProject.layout.buildDirectory.dir("staging-repo"))
             }
-            maven {
-                name = "sonatypeCentral"
-                url = uri("https://ossrh-staging-api.central.sonatype.com/service/local/staging/deploy/maven2/")
-                credentials {
-                    username = sub.findProperty("sonatypeUsername") as String? ?: ""
-                    password = sub.findProperty("sonatypePassword") as String? ?: ""
-                }
-            }
+            // Central uploads go through scripts/central-release.py for bundle and quota checks.
         }
 
         // Central 强制签名。优先内存 key（CI / 无 keyring 的机器），其次本地 keyring。
