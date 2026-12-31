@@ -44,10 +44,12 @@ def verify_signature(file, home, fingerprint):
             f"Invalid candidate signature: {file.name}")
 
 
-def verify_repository(repository, version, signature_verifier):
+def verify_repository(repository, version, signature_verifier, *, inventory=None):
     repository = Path(repository).resolve()
-    expected = coordinates()
+    expected = coordinates() if inventory is None else inventory
     group = repository / "com/netonstream"
+    require(not group.parent.is_symlink() and not group.is_symlink(), "Unsafe group path")
+    require(not any(p.is_symlink() for p in group.rglob("*")), "Symlink in staging repository")
     actual = {p.name for p in group.iterdir() if p.is_dir()}
     require(actual == set(expected), f"Candidate coordinate inventory mismatch: {actual ^ set(expected)}")
     manifest = []
@@ -110,11 +112,12 @@ def verify_repository(repository, version, signature_verifier):
         payloads = [p for p in directory.iterdir() if p.suffix in {".pom", ".module", ".jar", ".klib"}]
         if artifact != "neton-bom":
             require(any(p.name.endswith("-sources.jar") for p in payloads), f"Missing sources: {artifact}")
-            require(any(p.suffix == (".jar" if artifact == owner else ".klib")
+            require(any(p.suffix == (".jar" if artifact == owner or artifact.endswith("-jvm") else ".klib")
                         and not p.name.endswith(("-sources.jar", "-javadoc.jar")) for p in payloads),
                     f"Missing executable/metadata artifact: {artifact}")
         for file in payloads:
-            require(file.is_file() and not file.is_symlink(), "Unsafe candidate payload")
+            require(file.is_file() and file.name.startswith((prefix + "-", prefix + ".")),
+                    f"Unexpected payload: {file.name}")
             content = file.read_bytes()
             digest = hashlib.sha256(content).hexdigest()
             require(Path(str(file) + ".sha256").read_text().strip().lower() == digest,

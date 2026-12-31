@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 
 from candidate_artifacts import verify_repository, verify_signature
+from maven_rehearsal import collect, replay
 from reference_gate import clean_revision, require, run_logged, smoke
 
 
@@ -64,6 +65,11 @@ def main():
                 del secret
                 evidence['repository'] = verify_repository(repository, version,
                     lambda file: verify_signature(file, home, fingerprint))
+                objects = collect(repository, evidence['repository'])
+                mirror = output / 'mirror'
+                plan = replay(mirror, objects, apply=True)
+                evidence['mirror'] = {'objectCount': len(plan), 'sha256': plan}
+                del objects
                 consumer = output / 'consumer'
                 fixture = root / 'examples/release-gate'
                 consumer.mkdir()
@@ -82,7 +88,7 @@ def main():
                     'org.gradle.jvmargs=-Xmx2g -Xms1g -XX:MaxMetaspaceSize=512m\n'
                     'org.gradle.workers.max=2\n')
                 command = common + ['-p', str(consumer), f'-Pcandidate.version={version}',
-                    f'-Pcandidate.repository={repository}', 'linkReleaseExecutableMacosArm64']
+                    f'-Pcandidate.repository={mirror}', 'linkReleaseExecutableMacosArm64']
                 for attempt in (1, 2):
                     run_logged(retry + [str(output / f'consumer-build-{attempt}-attempt')] + command,
                                output / f'consumer-build-{attempt}.log',

@@ -1,0 +1,28 @@
+// Opt-in acceptance only. Do not change normal application dependency resolution.
+beforeProject { project ->
+    if (project.rootProject.projectDir.name != 'neton-application') return
+    def urlValue = project.providers.gradleProperty('pilotRepository').get()
+    def origin = new URI(urlValue)
+    def local = origin.scheme == 'http' && origin.host == '127.0.0.1'
+    if (!(local || origin.scheme == 'file' || urlValue == 'https://maven.netonstream.com')) {
+        throw new GradleException('Expected a local pilot repository or the Neton Maven endpoint')
+    }
+    project.repositories.exclusiveContent {
+        forRepository {
+            project.repositories.maven {
+                url = origin
+                allowInsecureProtocol = local
+            }
+        }
+        filter { includeModuleByRegex('com[.]netonstream', '(io|neton)(-.*)?') }
+    }
+    def ioVersion = project.providers.gradleProperty('pilotIoVersion').get()
+    project.configurations.configureEach {
+        resolutionStrategy.eachDependency {
+            if (requested.group == 'com.netonstream' &&
+                    (requested.name == 'io' || requested.name.startsWith('io-'))) {
+                useVersion(ioVersion)
+            }
+        }
+    }
+}

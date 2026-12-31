@@ -400,6 +400,8 @@ jobs:
         run: brew install postgresql@16 gnupg
       - name: Reject incomplete or tampered candidate fixtures
         run: python3 -m unittest discover -s tools/ci -p test_candidate_artifacts.py
+      - name: Verify immutable mirror replay
+        run: python3 -m unittest discover -s tools/ci -p test_maven_rehearsal.py
       - name: Stage, verify and consume candidate without remote publication
         run: python3 tools/ci/candidate_gate.py --pg-bin "$(brew --prefix postgresql@16)/bin" --output "$RUNNER_TEMP/neton-candidate-evidence"
       - name: Retain evidence and local candidate repository
