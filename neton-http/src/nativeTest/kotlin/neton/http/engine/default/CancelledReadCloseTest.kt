@@ -15,6 +15,7 @@ import neton.http.Response
 import neton.http.h1.Http1ServerConfig
 import neton.io.bytes.Buffer
 import neton.io.core.IoStream
+import neton.io.net.hasDetachedReceiveOnClose
 import neton.io.net.connect
 import neton.io.net.listen
 import neton.io.net.runReactor
@@ -42,7 +43,9 @@ class CancelledReadCloseTest {
                             peer.close()
                         }
                     }
-                    val stream = CancelledReadCloseStream(listener.accept())
+                    val accepted = listener.accept()
+                    val stream = if (it % 2 == 0 && accepted.hasDetachedReceiveOnClose()) accepted
+                        else CancelledReadCloseStream(accepted)
                     Http1ServerConfig().serveConnection(stream) {
                         yield()
                         Response.builder().body<Body>(EmptyBody)

@@ -1,5 +1,6 @@
 package neton.http.engine.default
 
+import neton.io.net.hasDetachedReceiveOnClose
 import kotlinx.coroutines.async
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.CancellationException
@@ -277,7 +278,8 @@ public class DefaultHttpAdapter(
     private suspend fun serveConnection(accepted: IoStream, tls: TlsContext?, shutdown: CompletableDeferred<Unit>) {
         // The socket's peer, taken before TLS wraps it; an IPv4 client of a dual-stack listener as IPv4.
         val peer = accepted.peerAddress?.toCanonical()?.ipString() ?: ""
-        val stream = if (kotlin.native.Platform.osFamily == kotlin.native.OsFamily.LINUX)
+        val stream = if (kotlin.native.Platform.osFamily == kotlin.native.OsFamily.LINUX &&
+            (tls != null || !accepted.hasDetachedReceiveOnClose()))
             CancelledReadCloseStream(accepted) else accepted
         val io: IoStream
         val alpn: String?
@@ -309,13 +311,60 @@ public class DefaultHttpAdapter(
         // HTTP/1 finishes encoding one response before calling the service again.
         // HTTP/2 streams overlap and must never share mutable response headers.
         val h1Headers = neton.http.header.HeaderMap.new()
-        val service = HttpService { request ->
-            handle(request, peer, handlerScope, tls != null,
-                if (request.version === StreamVersion.HTTP_11) h1Headers else null,
-                if (upgrades) { decision ->
-                    check(pending == null) { "Multiple upgrades on one connection" }
-                    pending = request.extensions to decision
-                } else null)
+        val service = object : HttpService {
+            private var decimalBuffer: ByteArray? = null
+            override val supportsTarget: Boolean get() = true
+            override val getLiteral: String? get() = dispatcher.getLiteral
+            override val postLiteral: String? get() = dispatcher.postLiteral
+            override fun tryBufferedTarget(method: neton.http.Method, path: String, query: String?, output: neton.http.h1.TypedOutput): StreamResponse<out StreamBody>? =
+                tryProjectedTarget(method, path, query, neton.http.uri.ShortQuery.NONE, output)
+
+            override fun tryProjectedTarget(method: neton.http.Method, path: String, query: String?, short: neton.http.uri.ShortQuery, output: neton.http.h1.TypedOutput): StreamResponse<out StreamBody>? {
+                if (upgrades || target != null ||
+                    policy.application != null || policy.observeHttpDispatch != null || serverConfig.timeout > 0) return null
+                val empty = output.bodyLength == 0L
+                val capacity = minOf(options.maxRequestBodyBytes, 1024L).toInt()
+                if (!empty && output.bodyLength > capacity) return null
+                val route = dispatcher.synchronous(method.asStr(), path.ifEmpty { "/" }) ?: return null
+                if (!accepting.load() || !admit()) return rejection(503, !empty).toStreamResponse(null)
+                var reserved = 0L
+                try {
+                    if (!accepting.load()) return rejection(503, !empty).toStreamResponse(null)
+                    val body = if (empty) EMPTY else {
+                        if (!reserveBody(2L * capacity)) return rejection(503).toStreamResponse(null)
+                        reserved = 2L * capacity
+                        output.takePayload(capacity) ?: return null
+                    }
+                    val number = route.number
+                    if (number != null) {
+                        val result = try {
+                            connectionHandlers.ensureActive()
+                            number.compute(neton.http.adapter.SyncQuery(query ?: "", short = short), body)
+                        } catch (t: Throwable) {
+                            val failed = NetonStreamLiveResponse(emptyMap(), options.streamQueueCapacity) { }
+                            return checkNotNull(handlerFailure(t, StreamRequest(output.snapshotRequest(), neton.http.EmptyBody).toBuffered(body, peer, tls != null, false), failed)).toStreamResponse(null)
+                        }
+                        // 1..11 bytes, below both compression and queued-body thresholds.
+                        // This H1 service cannot re-enter until the encoder has copied the bytes.
+                        val encoded = neton.http.adapter.decimalBytes(result, decimalBuffer)
+                        val snapshot = checkNotNull(ContentTypeSnapshot.forValue(route.mediaType))
+                        check(snapshot.offerTo(output, encoded))
+                        decimalBuffer = encoded
+                        return null
+                    }
+                    return renderImmediate(output.snapshotRequest(), route, body, connectionHandlers, peer, tls != null, null, h1Headers, output)
+                } finally {
+                    release(reserved)
+                }
+            }
+
+            override suspend fun call(request: StreamRequest<neton.http.Incoming>): StreamResponse<out StreamBody> =
+                handle(request, peer, handlerScope, tls != null,
+                    if (request.version === StreamVersion.HTTP_11) h1Headers else null,
+                    if (upgrades) { decision ->
+                        check(pending == null) { "Multiple upgrades on one connection" }
+                        pending = request.extensions to decision
+                    } else null)
         }
         val connection = if (upgrades) autoConfig.serveConnectionWithUpgrades(io, alpn, service)
             else autoConfig.serveConnection(io, alpn, service)
@@ -391,11 +440,11 @@ public class DefaultHttpAdapter(
                     val capacity = minOf(options.maxRequestBodyBytes, 1024L).toInt()
                     if (!reserveBody(2L * capacity)) return rejection(503).toStreamResponse(connectionJob)
                     initialBytes = 2L * capacity
-                    // The native HTTP/1 decoder only consumes a complete fixed-length body.
+                    // The native HTTP/1 decoder can consume a complete fixed-length or single-chunk body.
                     // Never bypass the H2 timeout or copy beyond the admitted capacity.
                     val input = request.body
                     val h2 = request.version === StreamVersion.HTTP_2
-                    val bufferedBody = if (!h2 && input is neton.http.Incoming) input.takeBufferedBody(capacity) else null
+                    val bufferedBody = if (!h2 && input is neton.http.Incoming) input.takeBufferedPayload(capacity) else null
                     if (bufferedBody != null) bufferedBody else {
                         val grow = BodyReservation(initialBytes)
                         growth = grow
@@ -415,8 +464,18 @@ public class DefaultHttpAdapter(
                 return rejection(503).toStreamResponse(connectionJob)
             } ?: return bodyTooLarge(dispatcher).toStreamResponse(connectionJob)
             val acceptEncoding = if (serverConfig.enableCompression) headerString(request, "accept-encoding") else null
-            val buffered = request.toBuffered(body, peer, secure,
-                onUpgrade != null && request.extensions.get<neton.http.OnUpgrade>() != null)
+            val upgrade = onUpgrade != null && request.extensions.get<neton.http.OnUpgrade>() != null
+            // Body limits, admission and the connection lifetime are already
+            // established. The outer finally owns all permits on this path.
+            if (!upgrade && target == null && policy.application == null && policy.observeHttpDispatch == null &&
+                serverConfig.timeout <= 0) {
+                val route = dispatcher.synchronous(request.method.asStr(), request.uri.path.ifEmpty { "/" })
+                if (route != null) {
+                    return checkNotNull(renderImmediate(request.parts, route, body, handlerScope.coroutineContext[Job], peer, secure, acceptEncoding, h1Headers, null))
+                }
+            }
+            val ready = ResponseHandoff()
+            val buffered = request.toBuffered(body, peer, secure, upgrade)
             if (buffered.canUpgrade) {
                 // Keep reservation and handoff on the connection executor. No detached handler can
                 // produce an accepted ticket after the HTTP connection has already been cancelled.
@@ -427,7 +486,6 @@ public class DefaultHttpAdapter(
                 }
                 return result.toEngine().toStreamResponse(connectionJob)
             }
-            val ready = ResponseHandoff()
             val live = NetonStreamLiveResponse(
                 corsHeaders = dispatcher.corsHeaders(buffered),
                 channelCapacity = options.streamQueueCapacity,
@@ -532,6 +590,31 @@ public class DefaultHttpAdapter(
         handlerFailure(t, request, live)
     } finally {
         release(reserved)
+    }
+
+    // This path always has a complete response and never starts a stream watcher.
+    private fun renderImmediate(
+        parts: neton.http.RequestParts, route: neton.http.adapter.SyncRoute, body: ByteArray,
+        activeJob: Job?, peer: String, secure: Boolean, acceptEncoding: String?,
+        h1Headers: neton.http.header.HeaderMap<neton.http.header.HeaderValue>?,
+        output: neton.http.h1.TypedOutput?,
+    ): StreamResponse<out StreamBody>? {
+        val bytes = try {
+            activeJob?.ensureActive()
+            route.render(neton.http.adapter.SyncQuery(parts.uri.query ?: ""), body)
+        } catch (t: Throwable) {
+            val failed = NetonStreamLiveResponse(emptyMap(), options.streamQueueCapacity) { }
+            return checkNotNull(handlerFailure(t, StreamRequest(parts, neton.http.EmptyBody).toBuffered(body, peer, secure, false), failed)).toStreamResponse(null)
+        }
+        val snapshot = ContentTypeSnapshot.forValue(route.mediaType)
+        if (output != null && snapshot != null && (!serverConfig.enableCompression || bytes.size < MIN_COMPRESS_BYTES) &&
+            snapshot.offerTo(output, bytes)) return null
+        val fields = snapshot?.headers
+            ?: mapOf("Content-Type" to listOf(route.mediaType))
+        val encoding = if (output != null && serverConfig.enableCompression && bytes.size >= MIN_COMPRESS_BYTES)
+            parts.header("accept-encoding")?.let(::headerText) else acceptEncoding
+        return maybeCompress(serverConfig.enableCompression, encoding,
+            EngineResponse(200, fields, bytes)).toStreamResponse(null, h1Headers)
     }
 
     private fun handlerFailure(t: Throwable, request: BufferedHttpRequest, live: NetonStreamLiveResponse): EngineResponse? {

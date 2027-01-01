@@ -9,7 +9,13 @@ internal class ContentTypeSnapshot private constructor(value: String) {
         put("Content-Type", buildList { add(value) })
     }
 
-    // isSensitive belongs to each response. Only the private ASCII bytes are shared.
+    // Private to the HTTP/1 encoder. Never return this mutable wrapper to application code.
+    private val encodingValue = HeaderValue.fromMaybeSharedUnchecked(bytes)
+
+    fun offerTo(output: neton.http.h1.TypedOutput, data: ByteArray): Boolean =
+        output.offer(encodingValue, data)
+
+    // Application-visible values still have independent sensitivity flags.
     fun newValue(): HeaderValue = HeaderValue.fromMaybeSharedUnchecked(bytes)
 
     companion object {

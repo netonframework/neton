@@ -5,6 +5,25 @@ import kotlin.test.assertEquals
 import kotlin.random.Random
 
 class DecimalTextTest {
+    @Test fun shortQueryMatchesStringIncludingDuplicateAndEmptyFields() {
+        val random = Random(88)
+        val alphabet = "ab&=123-9x0~"
+        fun check(raw: String) {
+            val bytes = ("xx" + raw).encodeToByteArray()
+            val short = neton.http.uri.ShortQuery.read(bytes, 2, bytes.size)
+            bytes.fill(0)
+            assertEquals(raw.length <= 9 && raw.all { it.code < 128 && it != '%' && it != '+' }, short.present)
+            if (!short.present) return
+            assertEquals(raw, short.text())
+            val query = SyncQuery("", short = short)
+            for (key in listOf("", "a", "b", "ab", "9", "=", "&", "a=b", "a&b", "你", "abcdefghi")) {
+                assertEquals(BufferedHttpDispatcher.queryInt(raw, key), query.queryIntOrNull(key), raw)
+            }
+        }
+        listOf("=99999999", "a=&a=8", "a=-&a=2", "&&=8", "a=1&a=2", "a&a=1", "=4", "a=-7", "a=13&b=42", "a=%37", "a=+7", "a=你", "a=12345678").forEach(::check)
+        repeat(5000) { check(CharArray(random.nextInt(11)) { alphabet.random(random) }.concatToString()) }
+    }
+
     @Test fun keyedReadsMatchFullQueryParsingAcrossFieldBoundaries() {
         val queries = listOf("&&k&other=1&k=2=3&&", "=1&=2&&", "k=%26%3D&%6B=4&k",
             "a+b=1&a%20b=2&k=&k=3", "k=你好&k=%FF", "flag&".repeat(4096) + "k=42")
@@ -35,6 +54,25 @@ class DecimalTextTest {
     @Test fun textUsesStandardTrimAndOverflowRules() {
         for (s in listOf(" +42\n", " -1", "１２", "-", "", "0", "-2147483649", "99999999999999999999999", "1 2"))
             assertEquals(s.trim().toIntOrNull(), decimalBody(s.encodeToByteArray()))
+    }
+
+    @Test fun serialDecimalReuse() {
+        var previous: ByteArray? = null
+        val random = Random(70)
+        fun verify(value: Int) {
+            val text = value.toString()
+            val next = decimalBytes(value, previous)
+            assertEquals(text, next.decodeToString())
+            assertEquals(previous?.size == next.size, previous === next)
+            previous = next
+        }
+        listOf(Int.MIN_VALUE, Int.MAX_VALUE, 1, 2, -1, 10, -10, 0).forEach(::verify)
+        repeat(10000) { verify(random.nextInt()) }
+        val route = SyncRoute.decimal { _, _ -> -123 }
+        val q = SyncQuery("")
+        val first = route.render(q, byteArrayOf())
+        first[0] = 0
+        assertEquals("-123", route.render(q, byteArrayOf()).decodeToString())
     }
 
     @Test fun roundTripSignedDecimal() {

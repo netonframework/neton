@@ -29,13 +29,16 @@ public suspend fun HttpResponse.writeIntText(value: Int) {
     write(decimalBytes(value))
 }
 
-internal fun decimalBytes(value: Int): ByteArray {
+internal fun decimalBytes(value: Int): ByteArray = decimalBytes(value, null)
+
+// Only the serial HTTP/1 encoder may supply a previous, already copied result.
+internal fun decimalBytes(value: Int, previous: ByteArray?): ByteArray {
     // Negative arithmetic also represents Int.MIN_VALUE.
     var n = if (value > 0) -value else value
     var size = if (value < 0) 2 else 1
     var rest = n
     while (rest <= -10) { rest /= 10; size++ }
-    val bytes = ByteArray(size)
+    val bytes = if (previous != null && previous.size == size) previous else ByteArray(size)
     do {
         bytes[--size] = ('0'.code - n % 10).toByte()
         n /= 10

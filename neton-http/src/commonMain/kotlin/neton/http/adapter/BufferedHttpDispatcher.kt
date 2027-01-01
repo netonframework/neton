@@ -240,6 +240,51 @@ public class BufferedHttpResponse(
     public val upgrade: neton.core.http.upgrade.UpgradeDecision.Accept? = null,
 )
 
+public class SyncQuery internal constructor(private val raw: String?, private val fallback: HttpRequest? = null,
+    private val short: neton.http.uri.ShortQuery = neton.http.uri.ShortQuery.NONE) {
+    public fun queryIntOrNull(name: String): Int? =
+        if (short.present) short.firstIntOrNull(name)
+        else if (raw != null) BufferedHttpDispatcher.queryInt(raw, name)
+        else checkNotNull(fallback).queryIntOrNull(name)
+}
+
+/**
+ * An opt-in, non-suspending, buffered 200 response. The callback must be short
+ * and non-blocking. The ordinary route pipeline is used whenever policy requires it.
+ * The callback owns its response bytes and must not subsequently mutate them.
+ */
+public class SyncRoute private constructor(
+    public val mediaType: String,
+    internal val render: (SyncQuery, ByteArray) -> ByteArray,
+    internal val number: DecimalHandler?,
+) : neton.core.interfaces.RouteHandler {
+    public constructor(mediaType: String, render: (SyncQuery, ByteArray) -> ByteArray) :
+        this(mediaType, render, null)
+
+    public fun interface DecimalHandler {
+        public fun compute(query: SyncQuery, body: ByteArray): Int
+    }
+
+    public companion object {
+        /** The transport owns the decimal encoding. The application only returns a value. */
+        public fun decimal(handler: DecimalHandler): SyncRoute =
+            SyncRoute("text/plain; charset=utf-8", { q, b -> decimalBytes(handler.compute(q, b)) }, handler)
+    }
+
+    override suspend fun invoke(context: HttpContext, args: neton.core.http.HandlerArgs) {
+        val request = context.request
+        val payload = render(SyncQuery(null, request), request.body())
+        context.response.contentType = mediaType
+        context.response.write(payload)
+    }
+}
+
+/** Decode a decimal text request body with the same rules as textIntOrNull. */
+public fun ByteArray.textIntOrNull(): Int? = decimalBody(this)
+
+/** Encode a decimal response without allocating an intermediate String. */
+public fun Int.decimalTextBytes(): ByteArray = decimalBytes(this)
+
 /**
  * Standard dispatcher for buffered HTTP transports.
  *
@@ -282,6 +327,8 @@ public class BufferedHttpDispatcher(
     private var accessObservabilityOn: Boolean = false
 
     public fun bind(ctx: NetonContext) {
+        syncGet = null
+        syncPost = null
         appContext = ctx
         requestEngine = ctx.get<RequestEngine>()
         rateLimitGate = ctx.getOrNull(RateLimitGate::class)
@@ -315,6 +362,48 @@ public class BufferedHttpDispatcher(
         accessLogEnabled = cachedLogger?.isEnabled(LogLevel.INFO) ?: false
         accessObservabilityOn = accessLogEnabled ||
             ctx.getOrNull(AccessLogWriter::class) != null
+        if (!accessObservabilityOn && !routeDiagnosticsOn && traceIngress == null &&
+            cachedCors == null && !securityInstalled && admissionGate == null && requestEngine != null) {
+            syncGet = syncIndex(HttpMethod.GET)
+            syncPost = syncIndex(HttpMethod.POST)
+        }
+    }
+
+    private var syncGet: SyncIndex? = null
+    private var syncPost: SyncIndex? = null
+
+    // Derive from resolved exact routes so duplicate and mounted routes keep their precedence.
+    private fun syncIndex(method: HttpMethod): SyncIndex? {
+        val routes = exactRoutes[method]?.filterValues { hit ->
+            val route = hit.route
+            route.handler is SyncRoute && !route.requireAuth && !route.freshAuth &&
+                route.permission == null && route.rateLimit == null && route.upgrade == null
+        } ?: return null
+        if (routes.isEmpty()) return null
+        return SyncIndex(routes)
+    }
+
+    private class SyncIndex(val routes: Map<String, MatchedRoute>) {
+        private val single = routes.values.singleOrNull()
+        val literal: String? get() = single?.compiled?.fullPattern
+
+        fun resolve(path: String): SyncRoute? {
+            val hit = if (single == null) routes[path] ?: return null
+                else if (single.compiled.fullPattern == path) single else return null
+            // Collections can be backed by mutable lists. Check them on every dispatch.
+            if (hit.route.parameterBindings.isNotEmpty() || hit.compiled.observers.isNotEmpty() ||
+                hit.compiled.interceptors.isNotEmpty()) return null
+            return hit.route.handler as? SyncRoute
+        }
+    }
+
+    internal val getLiteral: String? get() = syncGet?.literal
+    internal val postLiteral: String? get() = syncPost?.literal
+
+    internal fun synchronous(verb: String, path: String): SyncRoute? = when (verb.toHttpMethod()) {
+        HttpMethod.GET -> syncGet?.resolve(path)
+        HttpMethod.POST -> syncPost?.resolve(path)
+        else -> null
     }
 
     private fun buildCompiledRoutes(ctx: NetonContext): List<CompiledRoute> {
