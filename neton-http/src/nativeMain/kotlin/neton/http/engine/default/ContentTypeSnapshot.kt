@@ -12,6 +12,9 @@ internal class ContentTypeSnapshot private constructor(value: String) {
     // Private to the HTTP/1 encoder. Never return this mutable wrapper to application code.
     private val encodingValue = HeaderValue.fromMaybeSharedUnchecked(bytes)
 
+    fun offerDecimalTo(output: neton.http.h1.TypedOutput, number: Int): Boolean =
+        output.offerDecimal(encodingValue, number)
+
     fun offerTo(output: neton.http.h1.TypedOutput, data: ByteArray): Boolean =
         output.offer(encodingValue, data)
 

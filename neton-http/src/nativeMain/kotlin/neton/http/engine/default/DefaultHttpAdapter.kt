@@ -312,7 +312,6 @@ public class DefaultHttpAdapter(
         // HTTP/2 streams overlap and must never share mutable response headers.
         val h1Headers = neton.http.header.HeaderMap.new()
         val service = object : HttpService {
-            private var decimalBuffer: ByteArray? = null
             private var inputScratch: ByteArray? = null
             override val supportsTarget: Boolean get() = true
             override val getLiteral: String? get() = dispatcher.getLiteral
@@ -349,12 +348,8 @@ public class DefaultHttpAdapter(
                             val failed = NetonStreamLiveResponse(emptyMap(), options.streamQueueCapacity) { }
                             return checkNotNull(handlerFailure(t, StreamRequest(output.snapshotRequest(), neton.http.EmptyBody).toBuffered(body, peer, tls != null, false), failed)).toStreamResponse(null)
                         }
-                        // 1..11 bytes, below both compression and queued-body thresholds.
-                        // This H1 service cannot re-enter until the encoder has copied the bytes.
-                        val encoded = neton.http.adapter.decimalBytes(result, decimalBuffer)
                         val snapshot = checkNotNull(ContentTypeSnapshot.forValue(route.mediaType))
-                        check(snapshot.offerTo(output, encoded))
-                        decimalBuffer = encoded
+                        check(snapshot.offerDecimalTo(output, result))
                         return null
                     }
                     return renderImmediate(output.snapshotRequest(), route, body, connectionHandlers, peer, tls != null, null, h1Headers, output)
