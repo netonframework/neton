@@ -313,6 +313,7 @@ public class DefaultHttpAdapter(
         val h1Headers = neton.http.header.HeaderMap.new()
         val service = object : HttpService {
             private var decimalBuffer: ByteArray? = null
+            private var inputScratch: ByteArray? = null
             override val supportsTarget: Boolean get() = true
             override val getLiteral: String? get() = dispatcher.getLiteral
             override val postLiteral: String? get() = dispatcher.postLiteral
@@ -333,7 +334,11 @@ public class DefaultHttpAdapter(
                     val body = if (empty) EMPTY else {
                         if (!reserveBody(2L * capacity)) return rejection(503).toStreamResponse(null)
                         reserved = 2L * capacity
-                        output.takePayload(capacity) ?: return null
+                        if (route.borrowBody) {
+                            val data = output.takePayload(capacity, inputScratch) ?: return null
+                            inputScratch = data
+                            data
+                        } else output.takePayload(capacity) ?: return null
                     }
                     val number = route.number
                     if (number != null) {

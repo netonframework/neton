@@ -242,6 +242,10 @@ public class BufferedHttpResponse(
 
 public class SyncQuery internal constructor(private val raw: String?, private val fallback: HttpRequest? = null,
     private val short: neton.http.uri.ShortQuery = neton.http.uri.ShortQuery.NONE) {
+    public fun queryIntOrDefault(name: String, defaultValue: Int): Int =
+        if (short.present) short.firstIntOrDefault(name, defaultValue)
+        else queryIntOrNull(name) ?: defaultValue
+
     public fun queryIntOrNull(name: String): Int? =
         if (short.present) short.firstIntOrNull(name)
         else if (raw != null) BufferedHttpDispatcher.queryInt(raw, name)
@@ -257,6 +261,7 @@ public class SyncRoute private constructor(
     public val mediaType: String,
     internal val render: (SyncQuery, ByteArray) -> ByteArray,
     internal val number: DecimalHandler?,
+    internal val borrowBody: Boolean = false,
 ) : neton.core.interfaces.RouteHandler {
     public constructor(mediaType: String, render: (SyncQuery, ByteArray) -> ByteArray) :
         this(mediaType, render, null)
@@ -269,6 +274,10 @@ public class SyncRoute private constructor(
         /** The transport owns the decimal encoding. The application only returns a value. */
         public fun decimal(handler: DecimalHandler): SyncRoute =
             SyncRoute("text/plain; charset=utf-8", { q, b -> decimalBytes(handler.compute(q, b)) }, handler)
+
+        /** The body is read-only and valid only during compute. Copy it before retaining it. */
+        public fun decimalBorrowed(handler: DecimalHandler): SyncRoute =
+            SyncRoute("text/plain; charset=utf-8", { q, b -> decimalBytes(handler.compute(q, b)) }, handler, true)
     }
 
     override suspend fun invoke(context: HttpContext, args: neton.core.http.HandlerArgs) {

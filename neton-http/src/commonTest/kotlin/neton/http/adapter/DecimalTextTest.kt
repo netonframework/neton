@@ -5,6 +5,16 @@ import kotlin.test.assertEquals
 import kotlin.random.Random
 
 class DecimalTextTest {
+    @Test fun defaultQueryRetainsFullRangeAndFallbackSemantics() {
+        for (raw in listOf("a=-2147483648", "a=2147483647", "a=2147483648", "a=-2147483649",
+            "a=0&a=99", "a=&a=2", "a=%37", "a=+17", "b=2", "")) {
+            val request = SyncQuery(raw)
+            for (fallback in listOf(Int.MIN_VALUE, 0, 17, Int.MAX_VALUE)) {
+                assertEquals(request.queryIntOrNull("a") ?: fallback, request.queryIntOrDefault("a", fallback), raw)
+            }
+        }
+    }
+
     @Test fun shortQueryMatchesStringIncludingDuplicateAndEmptyFields() {
         val random = Random(88)
         val alphabet = "ab&=123-9x0~"
@@ -17,7 +27,10 @@ class DecimalTextTest {
             assertEquals(raw, short.text())
             val query = SyncQuery("", short = short)
             for (key in listOf("", "a", "b", "ab", "9", "=", "&", "a=b", "a&b", "你", "abcdefghi")) {
-                assertEquals(BufferedHttpDispatcher.queryInt(raw, key), query.queryIntOrNull(key), raw)
+                val expected = BufferedHttpDispatcher.queryInt(raw, key)
+                assertEquals(expected, query.queryIntOrNull(key), raw)
+                assertEquals(expected ?: Int.MIN_VALUE, query.queryIntOrDefault(key, Int.MIN_VALUE), raw)
+                assertEquals(expected ?: 42, query.queryIntOrDefault(key, 42), raw)
             }
         }
         listOf("=99999999", "a=&a=8", "a=-&a=2", "&&=8", "a=1&a=2", "a&a=1", "=4", "a=-7", "a=13&b=42", "a=%37", "a=+7", "a=你", "a=12345678").forEach(::check)
